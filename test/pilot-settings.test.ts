@@ -54,3 +54,16 @@ test('fixture pilot needs no key or allowance and issues no real feedback', () =
   assert.equal(pilot.feedbackEnabled, false);
   assert.equal(budget, undefined);
 });
+
+test('pilot settings left behind without PILOT_MODE stop startup instead of starting an uncapped server', () => {
+  // A missing PILOT_MODE line would otherwise start a plain hosted live server: no request ceiling, no guest cap,
+  // the access link back on and metrics open to every guest.
+  for (const name of ['PILOT_REQUEST_LIMIT', 'PILOT_FEEDBACK_LIMIT', 'PILOT_GRANT_LIMIT', 'PILOT_OPERATOR_TOKEN']) {
+    assert.throws(() => pilotSettings({ [name]: '5' }, 'live', hosted), new RegExp(name + ' is set but PILOT_MODE is not'), name);
+    assert.throws(() => pilotSettings({ [name]: '5' }, 'fixture'), new RegExp(name + ' is set but PILOT_MODE is not'), name);
+  }
+  // An explicit 0 is the operator's own choice to run without the pilot profile, and an empty value counts as unset.
+  assert.deepEqual(pilotSettings({ PILOT_MODE: '0', PILOT_REQUEST_LIMIT: '5' }, 'live', hosted), {});
+  assert.deepEqual(pilotSettings({ PILOT_REQUEST_LIMIT: '' }, 'live', hosted), {});
+  assert.deepEqual(pilotSettings({}, 'live', hosted), {});
+});

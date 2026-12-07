@@ -66,9 +66,9 @@ Every request passes the same checks in the same order. The order below is the o
 |---|---|---|---|
 | 1 | **Host.** The `Host` header must be the allowed host for the profile. | All requests | `403` JSON `invalid_request`. This response is sent before step 2, so it carries no security headers. |
 | 2 | **Response headers.** Sets `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. Adds `Strict-Transport-Security: max-age=31536000` in the hosted and pilot profiles. | All requests that pass step 1 | Does not stop a request. |
-| 3 | **Method.** The three API POST routes, and `/pilot/access` in a pilot, accept only `POST`. Every other path accepts only `GET` and `HEAD`. | All | `405` with an `Allow` header. JSON `invalid_request` for a POST route, the text `Method not allowed` otherwise. |
+| 3 | **Method.** In a pilot, a `GET` or `HEAD` to `/pilot/access` is answered first: `303` to `/` with `Cache-Control: no-store`. The three API POST routes, and `/pilot/access` in a pilot, otherwise accept only `POST`. Every other path accepts only `GET` and `HEAD`. | All | `405` with an `Allow` header. JSON `invalid_request` for a POST route, the text `Method not allowed` otherwise. |
 | 4 | **Health.** `/health` answers here. | `/health` | `200 {"status":"ok"}`. Never gated. |
-| 5 | **Pilot entry.** `POST /pilot/access` is handled here. | Pilot only | See [API: `POST /pilot/access`](api.md#post-pilotaccess). |
+| 5 | **Pilot entry.** `POST /pilot/access` is handled here. A correct passphrase from a browser that already holds a valid grant keeps that grant and uses no place under `PILOT_GRANT_LIMIT`. | Pilot only | See [API: `POST /pilot/access`](api.md#post-pilotaccess). |
 | 6 | **Pilot metrics.** `/api/metrics` needs the operator bearer. | Pilot only | `401` JSON `access`, or `200` with the counts. |
 | 7 | **Gate.** First the access link exchange (hosted only), then the grant cookie check. | Hosted and pilot | `303` with a new grant, or `401`. See [Access profiles](#access-profiles). |
 | 8 | **Metrics.** `/api/metrics` answers here. | Local, hosted, fixture preview | `200` with the counts. `404` with an empty body in the Vercel preview. |
@@ -191,7 +191,7 @@ app.ts  ->  cachedDeals (cache.ts)  ->  fixtureDeals (fixture.ts)        when DE
 - If the provider answers `404` to a POST, the session is treated as lost. That call fails with `502 unavailable` and the next call opens a new session. Nothing is retried.
 - `close()` ends the session with one `DELETE`, bounded by one second.
 
-**Timeouts.** Each lookup and each report has one deadline, 10 seconds by default. `server.ts` does not change it. The deadline covers waiting for the session and the tool call itself. When it passes, the HTTP request is aborted and the call fails with `504 unavailable`. The SDK's own reconnection is turned off (`maxRetries: 0`).
+**Timeouts.** Each lookup and each report has one deadline, 10 seconds by default. `server.ts` does not change it. The deadline covers waiting for the session and the tool call itself. When it passes, the HTTP request is aborted and the call fails with `504 unavailable`. No MCP `notifications/cancelled` request follows, so a timed-out tool call sends nothing further. The one exception is a session that is still being opened when the deadline passes: once the provider has issued a session id, the server ends that session with one `DELETE`, under its own one-second deadline, and in a pilot that `DELETE` counts against the allowance. Every outbound request runs under a deadline: one made outside any deadline is refused unsent with `504 unavailable`. In a live pilot, a report's one deadline also covers any wait for a feedback place. The SDK's own reconnection is turned off (`maxRetries: 0`).
 
 **What a cold lookup sends.** On the first check after startup the tests record these requests to the endpoint:
 
@@ -217,7 +217,7 @@ The SDK starts request 3 without waiting for it, so it can overlap request 4. Th
 | `2xx` | Passed to the SDK |
 | `405` to a non-POST request | Passed to the SDK (the provider offers no standing stream) |
 | `401`, `403` | `403 access` |
-| `429` | `429 rate_limited`, with the delay from `Retry-After` when it is whole seconds or an HTTP date |
+| `429` | `429 rate_limited`, with the delay from `Retry-After` when it is whole seconds or an HTTP date. On a lookup it also starts the hold described below. |
 | `408`, `504` | `504 unavailable` |
 | `404` to a POST | Session lost, then `502 unavailable` |
 | Anything else | `502 unavailable` |
@@ -233,6 +233,8 @@ The SDK starts request 3 without waiting for it, so it can overlap request 4. Th
 - Code-free deals are read only for the states `offers`, `empty` and `untested`.
 
 `lookup(card)` then calls `projectCheckout`, which applies the per-card link rules described under [Security properties](#security-properties) and keeps at most five deals.
+
+**Hold after a rate limit.** When the provider rate-limits a lookup, as an HTTP `429` or as a named rate refusal in the tool result, `lookupMerchant` holds later lookups until the provider's delay has passed, or for 30 seconds when the provider gave none. A held lookup fails at once with `429 rate_limited` and `retryAfterSeconds` set to the remaining whole seconds. It sends neither the checkout call nor the store check, so it reserves nothing from a pilot budget. The hold keeps the longest delay the provider asked for and ends by time alone: a lookup that was already in flight and then succeeds, or a later rate limit with a shorter delay, does not end it early. The hold is in memory, per process, and covers every store. Reports are not held. Other failures, such as `unavailable` or a timeout, start no hold. A stored answer in the cache is still served during a hold, because it never reaches the live adapter.
 
 **Reports.** `report` calls `report_code_outcome` with `{ merchant, code_ref, outcome }`. The receipt must echo the same merchant, code reference and outcome with `recorded: true`, a valid `received_at` and a `standing_note`. Anything else is `502 unavailable`.
 
@@ -256,7 +258,7 @@ A live pilot gives the live adapter a `PilotBudget(limit, feedbackLimit)` built 
 - **When it is exhausted.** The request is not sent and the call fails with `429 pilot_budget_exhausted`. A limit of zero prevents even initialization.
 - **A failed request still counts.** A request the provider throttles has been sent, so it is spent.
 - **A reused answer costs nothing.** It never reaches the live adapter.
-- **Feedback has its own ceiling inside the total.** `withFeedback` refuses a report when the request budget is spent or when sent plus pending reports have reached `feedbackLimit`. It reserves one feedback slot, and the slot becomes spent at the moment the `report_code_outcome` request is dispatched. If the call fails before that request is sent, the reservation is released.
+- **Feedback has its own ceiling inside the total.** `withFeedback` refuses a report when the request budget is spent or when sent reports have reached `feedbackLimit`. When sent plus pending reports have reached `feedbackLimit` and at least one of them is still pending, the report waits, within its own 10-second deadline, for a pending report to be sent or released, and then checks again: it is refused with `pilot_budget_exhausted` if the place was spent, and goes ahead if it was released. A wait that outlasts the deadline ends as a timeout before dispatch, with `504 unavailable` and the receipt `unknown`. It reserves one feedback slot, and the slot becomes spent at the moment the `report_code_outcome` request is dispatched. If the call fails before that request is sent, the reservation is released.
 - **There is no refill.** The counters only go up. They reset when the process restarts.
 - The operator reads the counters as `pilotBudget` in `GET /api/metrics`.
 
@@ -314,18 +316,18 @@ In a live pilot each request to the provider is first counted against the budget
 | What is stored | Every valid answer, whatever its state, including `unresolved`. Errors are never stored. |
 | Lifetime | From the moment the provider call resolves, for `LOOKUP_CACHE_SECONDS`, or until the provider's own expiry if that is earlier. The provider's expiry is `generated_at` plus `ttl_seconds` and applies only when the provider reports a numeric TTL. An answer that is already past that expiry on receipt is not stored. |
 | Boundary | An answer is reused up to the last millisecond of its lifetime and fetched again at the boundary. |
-| In-flight sharing | Concurrent checks for the same key share one provider call. The check that started the call gets a fresh answer. The checks that joined it get a reused answer. |
+| In-flight sharing | Concurrent checks for the same key share one provider call. The check that started the call and the checks that joined it all get the same fresh answer. None of them is marked `reused`. |
 | Failure | A failed call rejects every check waiting on it. Nothing is stored and nothing is retried. An expired answer is never served in place of an error. |
 | Isolation | Each caller gets its own deep copy. Changing a returned answer does not change the stored one. |
 | Cleanup | Each time an answer is stored, expired answers for other stores are removed. |
 
 **Per-card projection.** With the live adapter the stored answer is the store-level read. Links are filtered for the asking card each time, so two cards with different retailer hosts can share one read and still get different links.
 
-**The `reused` flag.** A reused answer carries `reused: true`. A fresh answer has no `reused` field. The reader then shows "Previous answer reused." and the original check time.
+**The `reused` flag.** Only an answer served from the stored entries carries `reused: true`. A fresh answer has no `reused` field, and neither has an answer a check got by joining another check's in-flight call. The reader then shows "Previous answer reused." and the original check time.
 
 **`checkedAt`.** The cache stamps each answer with the time the provider call resolved, unless the adapter already supplied a time. A reused answer keeps the original `checkedAt`, so it is older than the request.
 
-**The `cache_reuse` metric.** `server.ts` gives the cache an `onReuse` hook that counts `cache_reuse` for the card that asked. It fires once for each check answered from a stored answer and once for each check that joined a call that then succeeded. `check` is counted for every accepted check, reused or not.
+**The `cache_reuse` metric.** `server.ts` gives the cache an `onReuse` hook that counts `cache_reuse` for the card that asked. It fires once for each check answered from a stored answer and once for each check that joined a call that then succeeded, although a joined check's answer is not marked `reused`. `check` is counted for every accepted check, reused or not.
 
 **Feedback tokens are not reused.** `app.ts` issues new tokens on every check, including a check answered from a stored answer.
 
@@ -361,7 +363,7 @@ A token is a random UUID. The server stores, per token: the reader session id, t
 | `recorded` | The provider acknowledged the outcome | `recorded` | 200 |
 | `access` | The provider refused access | `access` | 403 |
 | `not_sent` | The pilot budget stopped the report before it was sent | `not_sent` | 429 |
-| `unknown` | No confirmed acknowledgment: a timeout, a provider failure or an invalid receipt | `unknown` | 502 |
+| `unknown` | No confirmed acknowledgment: a timeout, a provider failure or an invalid receipt. Also a live pilot report whose deadline passed while it waited for a feedback place. | `unknown` | 502 |
 | (no usable entry) | Unissued, expired, or bound to another reader | `unavailable` | 404 |
 
 Rules:
@@ -390,14 +392,14 @@ A profile is chosen by environment variables at startup. The gate itself is `cre
 | `access` cookie | None | `Max-Age=43200; HttpOnly; Secure; SameSite=Strict` | `Max-Age=43200; HttpOnly; Secure; SameSite=Lax` | None |
 | `Strict-Transport-Security` | No | Yes | Yes | No |
 | How a visitor gets in | Opens the URL | Opens any page address with `?access=<token>` once. The server sets a grant cookie and redirects to the same path without the query. | Enters the passphrase (the value of `ACCESS_TOKEN`) in the form the server shows. The form posts to `/pilot/access`. `?access=` is ignored. | Opens the URL |
-| Limit on visitors | None | None. Each access link visit issues a new grant. | `PILOT_GRANT_LIMIT` grants per process, default 25. After that the form answers `503`. | None |
+| Limit on visitors | None | None. Each access link visit issues a new grant. | `PILOT_GRANT_LIMIT` grants per process, default 25. A correct passphrase from a browser that already holds a valid grant uses none. After that the form answers `503` to a browser without a valid grant. | None |
 | Who reads metrics | Anyone who can reach the loopback address | Anyone holding a valid grant | Only a request with `Authorization: Bearer <operator token>`. A grant cookie is not accepted. | Container: same as local. Vercel: nobody, the route answers `404`. |
 | Per-grant write limit | No | No | 30 POSTs per 60 seconds | No |
 | Provider request budget | No | No | Live pilot only | No |
 | Feedback tokens | Live mode | Live mode | Live mode with `PILOT_FEEDBACK_LIMIT` above zero | Never |
 | Refused at startup, beyond the common checks | Nothing | Half of the host and token pair, a malformed `PUBLIC_HOST`, a short `ACCESS_TOKEN`, `VERCEL=1` | The hosted refusals, plus bad pilot secrets or limits | `VERCEL=1` with live mode or hosted settings, a malformed `VERCEL_URL` |
 
-The last row is spelled out below. All profiles refuse to start on a bad `PORT`, a `DEALS_MODE` other than `fixture` or `live`, a `LOOKUP_CACHE_SECONDS` that is not a whole number of zero or more, or a catalog with a repeated card id. Each profile adds its own refusals:
+The last row is spelled out below. All profiles refuse to start on a bad `PORT`, a `DEALS_MODE` other than `fixture` or `live`, a `LOOKUP_CACHE_SECONDS` that is not a whole number of zero or more, or a catalog with a repeated card id. When `PILOT_MODE` is unset, every profile also refuses to start if `PILOT_REQUEST_LIMIT`, `PILOT_FEEDBACK_LIMIT`, `PILOT_GRANT_LIMIT` or `PILOT_OPERATOR_TOKEN` is set to a non-empty value. With `PILOT_MODE=0` they are ignored. Each profile adds its own refusals:
 
 | Profile | Also refused at startup |
 |---|---|
@@ -411,8 +413,8 @@ Startup error messages name the setting and never print its value.
 Points that are easy to miss:
 
 - **Hosted expects a TLS-terminating proxy in front.** The server itself speaks plain HTTP. It sets `Secure` cookies, sends HSTS and requires an `https://` origin on every POST. The server never reads `X-Forwarded-*` headers.
-- **The grant cap in a pilot counts grants issued, not people present.** It is never reduced. A visitor who enters the passphrase twice uses two grants.
-- **A wrong passphrase is checked before the cap.** When the pilot is full, a wrong passphrase still answers `401` and a correct one answers `503`.
+- **The grant cap in a pilot counts grants issued, not people present.** It is never reduced. A visitor who enters the passphrase again in a browser that holds a valid grant keeps that grant and uses no more. A visitor who enters it on two devices, or after the grant has expired, uses two grants.
+- **A wrong passphrase is checked before the cap.** When the pilot is full, a wrong passphrase still answers `401`, whatever the cookie. A correct one answers `503`, unless the browser already holds a valid grant, which is redirected.
 - **The container preview keeps the loopback host rule.** The `Host` header must name the port the process listens on. Publishing the container port on a different host port makes every request fail the host check.
 - **`VERCEL=1` without `VERCEL_URL` falls back to the local host rule.** The code does not refuse this combination.
 - The reason the pilot uses `SameSite=Lax` and the other profiles use `Strict` is not stated in the code.
@@ -433,12 +435,14 @@ A grant is the server's record that a browser passed the gate.
 flowchart TD
     R["Request"] --> H{"Host header allowed?"}
     H -- "no" --> E403["403 invalid_request"]
-    H -- "yes" --> M{"Method fits the route?"}
+    H -- "yes" --> PG{"Pilot, GET or HEAD to /pilot/access?"}
+    PG -- "yes" --> R303["303 to / with no-store"]
+    PG -- "no" --> M{"Method fits the route?"}
     M -- "no" --> E405["405 with Allow header"]
     M -- "yes" --> HL{"Path is /health?"}
     HL -- "yes" --> OK["200 status ok"]
     HL -- "no" --> PE{"Pilot and path is /pilot/access?"}
-    PE -- "yes" --> PF["Passphrase exchange: 303 with a grant, or 400, 401, 403, 413, 415, 503"]
+    PE -- "yes" --> PF["Passphrase exchange: 303 with a new grant or the existing one, or 400, 401, 403, 413, 415, 503"]
     PE -- "no" --> PM{"Pilot and path is /api/metrics?"}
     PM -- "yes" --> OB{"Operator bearer matches?"}
     OB -- "yes" --> MET["200 metrics"]
@@ -469,6 +473,7 @@ The server writes nothing to disk. This table lists everything it holds and what
 | Write timestamps per grant | On each grant | A rolling 60 seconds | Gone with the grants. |
 | Feedback tokens and receipts | `Feedback` | 30 minutes each | All gone. An outcome sent with an old token answers `404`. A receipt that was `recorded` or `unknown` can no longer be replayed. |
 | Stored answers and in-flight calls | `cachedDeals` | Up to `LOOKUP_CACHE_SECONDS` each | Empty. The next check for each store calls the provider. |
+| Hold after a provider rate limit | `createLiveDeals` | Until the longest delay the provider asked for has passed, 30 seconds for a rate limit without one | Gone. The next check calls the provider. |
 | Pilot budget counters | `PilotBudget` | Until the process ends | Zero spent. The full `PILOT_REQUEST_LIMIT` and `PILOT_FEEDBACK_LIMIT` apply again, whatever was spent before. |
 | The MCP session | `createLiveDeals` | Until closed or lost | Closed with a `DELETE` on a clean shutdown. The next call opens a new one, which costs the session setup requests again. |
 

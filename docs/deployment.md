@@ -359,9 +359,12 @@ Everything in [section 4](#4-hosted-behind-a-tls-proxy) applies. The proxy must 
 In pilot mode:
 
 - `ACCESS_TOKEN` is the passphrase. The access link is off: `?access=` is ignored.
-- A correct passphrase issues a 12-hour grant cookie, `SameSite=Lax`, and uses one of `PILOT_GRANT_LIMIT` admissions.
+- A correct passphrase issues a 12-hour grant cookie, `SameSite=Lax`, and uses one of `PILOT_GRANT_LIMIT` admissions. Entered again in a browser that still holds a valid grant, it keeps that grant and uses no admission. An expired, unknown or malformed grant cookie gets a new grant, which counts.
+- Reopening or reloading the entry address `/pilot/access` (a `GET` or `HEAD`) leads back to `/`, which shows the form, or the page itself to an admitted browser.
 - Each grant may make 30 API writes a minute. More get 429 with a `Retry-After` header.
 - `GET /api/metrics` accepts only `Authorization: Bearer <PILOT_OPERATOR_TOKEN>`. A guest's cookie gets 401.
+
+Keep `PILOT_MODE=1` in the pilot's environment. If that line is missing while `PILOT_REQUEST_LIMIT`, `PILOT_FEEDBACK_LIMIT`, `PILOT_GRANT_LIMIT` or `PILOT_OPERATOR_TOKEN` is still set, the server refuses to start with `<NAME> is set but PILOT_MODE is not. Set PILOT_MODE=1 for a pilot run, or PILOT_MODE=0 to run without it`, so it never starts as a hosted server with no request ceiling and no guest cap. To run the same environment without the pilot profile, set `PILOT_MODE=0`.
 
 ### Open a session
 
@@ -408,7 +411,7 @@ The answer in live pilot mode has this shape. The numbers are examples.
 {
   "since": "2026-12-06T20:00:00.000Z",
   "cards": { "scarlett-2i2": { "check": 3, "cache_reuse": 1, "retailer_click": 2 } },
-  "pilotBudget": { "limit": 23, "dispatched": 7, "remaining": 16, "feedbackLimit": 5, "feedbackDispatched": 1 }
+  "pilotBudget": { "limit": 21, "dispatched": 7, "remaining": 14, "feedbackLimit": 5, "feedbackDispatched": 1 }
 }
 ```
 
@@ -425,12 +428,14 @@ The wording below is from `src/app.ts` and `src/reader/client.js`. The statuses 
 |---|---|---|
 | Opens a card with no grant | 401 | **Access required**. "Enter the passphrase the organizer shared with you." A **Passphrase** field and a **Continue** button. |
 | Enters a wrong passphrase | 401 | The same form with "That passphrase did not match. Try again." |
-| Enters the right passphrase after the admission limit is reached | 503 | **Pilot session is full**. "Ask the organizer when you can try again." |
+| Enters the right passphrase after the admission limit is reached, in a browser without a valid grant | 503 | **Pilot session is full**. "Ask the organizer when you can try again." |
 | Enters the right passphrase | 303 | The card they asked for. In fixture mode it says **Example data**. |
+| Enters the right passphrase again while still admitted, even after the limit is reached | 303 | The card they asked for. No admission is used and the grant is unchanged. |
+| Reopens or reloads the address `/pilot/access` | 303 | The page at `/`: the passphrase form, or the page itself for an admitted browser. |
 | The request limit is spent | 429 | "This pilot has used its store checks for now. You can still visit the retailer." |
 | Sends feedback after the limits are spent | 429 | "Your report was not sent. This pilot has used its allowance." |
 | Makes more than 30 writes in a minute | 429 | "Too many requests from this page. Try again shortly." |
-| The provider limits the account | 429 | "SimplyCodes is limiting store checks." |
+| The provider limits the account | 429 | "SimplyCodes is limiting store checks." Until the provider's delay has passed, or for 30 seconds when it gave none, the server answers further checks that need the provider the same way itself, without a provider request. |
 | Chooses **Check store savings** after the grant expired or the server restarted | 401 | "Your access to this page has ended. Reload this page and enter the passphrase again." |
 
 Once a guest is on the card, the retailer link is an ordinary link and works in every state.
@@ -475,6 +480,7 @@ The comment in `src/server.ts` gives the reason: container instances there have 
 - **No metrics.** `GET /api/metrics` answers 404.
 - **Secure cookies.** The reader cookie is marked `Secure`.
 - **No access gate.** There is no access link and no passphrase. Anyone who can reach the host name can open the card.
+- **Privacy depends on Vercel Deployment Protection.** The preview answers only on the deployment's generated host name and has no gate of its own, so it stays private only while the project's Deployment Protection stays on. With protection off, anyone with the address can read the example offers, which breaks the rule that [illustrative examples stay offline](product-rules.md). The server cannot detect that setting: checking it is the operator's job.
 
 ### What must be true for it to work
 
@@ -484,7 +490,7 @@ The comment in `src/server.ts` gives the reason: container instances there have 
 | `VERCEL_URL` is a bare host name in lower case | The server refuses anything else with `A fixture preview requires an isolated HTTPS fixture host`. |
 | `FIXTURE_LISTEN_ALL=1`, so that the server listens on `0.0.0.0` | Set by the `Dockerfile`. Without it the server listens on `127.0.0.1` only. |
 | `DEALS_MODE` is `fixture` or unset | Set by the `Dockerfile`. |
-| `PUBLIC_HOST`, `ACCESS_TOKEN` and `PILOT_MODE` are not set | Otherwise the server refuses to start. |
+| `PUBLIC_HOST`, `ACCESS_TOKEN`, `PILOT_MODE` and the other `PILOT_*` settings are not set | Otherwise the server refuses to start. |
 | The platform sends requests to the port in `PORT`, default 3000 | Not verified. |
 | The platform passes the original `Host` header to the container | Not verified. |
 
@@ -495,6 +501,8 @@ This repository holds no Vercel project configuration. Creating the deployment i
 1. Deploy the `Dockerfile` as a container on the platform.
 
 2. Do not add any secret or any of the hosted settings to the project's environment.
+
+   Keep Deployment Protection on. Do not attach a production or branch domain, do not create a shareable link or a protection bypass, and do not send the address to guests.
 
 3. Open the deployment-specific URL the platform reports, and check `/health` on the same host.
 
@@ -509,7 +517,7 @@ This repository holds no Vercel project configuration. Creating the deployment i
 - **Only the deployment-specific host answers.** By the host rule, a custom domain or another alias of the same deployment gets 403, unless the platform rewrites `Host` to `VERCEL_URL`. That was not verified.
 - **If `VERCEL_URL` is missing, nothing public works.** The server starts without an error and falls back to answering `127.0.0.1` and `localhost` only. If every request gets 403, check this first.
 - **Each instance has its own memory.** In fixture mode that affects only stored example answers.
-- **It is public.** Do not put anything on the preview that is not already public in the repository.
+- **It is public if protection is off.** Do not put anything on the preview that is not already public in the repository.
 
 The 403, the 404 on metrics, the refusal of hosted settings and the `VERCEL_URL` error were confirmed locally by starting the server in fixture mode with `VERCEL=1` and a placeholder `VERCEL_URL`. The refusal of `DEALS_MODE=live` is from reading the code; the server was not started in live mode. Nothing was deployed.
 

@@ -25,6 +25,17 @@ const dealRows = (html: string) => listRows(html, '<ul class="deal-list">', '</s
 // The provenance section, from its opening tag to its end.
 const about = (html: string) => html.slice(html.indexOf('<details class="about'), html.indexOf('</details>', html.indexOf('<details class="about')));
 const storeScope = /Savings checks cover the store\. Confirm whether this product qualifies at checkout\./;
+const providerLabels = { live: 'Savings provider: SimplyCodes', fixture: 'SimplyCodes demonstration with example data' } as const;
+// The scope note the reader shows above the results, outside "About this check": the provider
+// label, then the store-scope sentence. The "Source" entry in the provenance section does not count.
+function assertScopeNote(html: string, mode: keyof typeof providerLabels, message?: string) {
+  const provenance = html.indexOf('<details class="about');
+  const shown = provenance < 0 ? html : html.slice(0, provenance);
+  const note = shown.match(/<p class="scope"><strong>([^<]*)<\/strong><br>([^<]*)<\/p>/);
+  assert(note, `scope note above the results${message ? `: ${message}` : ''}`);
+  assert.equal(note[1], providerLabels[mode], message);
+  assert.match(note[2], storeScope, message);
+}
 
 test('the initial recommendation and original links are available without JavaScript', () => {
   const page = renderReader(card, 'fixture');
@@ -59,6 +70,16 @@ test('offer results preserve provider order, exact decoded URLs and separate evi
   assert.deepEqual(hrefs, [revealUrl, 'https://example.com/store']);
 });
 
+test('a successful check names its provider above the results: SimplyCodes when live, example data in a fixture', () => {
+  const fixture = renderLookup(exampleLookup).html;
+  assertScopeNote(fixture, 'fixture');
+  assert.doesNotMatch(fixture.slice(0, fixture.indexOf('<details class="about')), /Savings provider: SimplyCodes/);
+
+  const live = renderLookup({ ...exampleLookup, mode: 'live' }).html;
+  assertScopeNote(live, 'live');
+  assert.doesNotMatch(live, /SimplyCodes demonstration with example data|example data/);
+});
+
 test('non-offer results explain their own scope and omit handoff actions', () => {
   const expectations = {
     empty: 'No offers returned',
@@ -81,6 +102,8 @@ test('non-offer results explain their own scope and omit handoff actions', () =>
     assert.doesNotMatch(result.html, /<a\b|Send feedback/, state);
     assert.match(result.html, /Evidence date unavailable/, state);
     if (state === 'scoped_negative') assert.match(result.html, /Public store promotions/);
+    assertScopeNote(result.html, 'fixture', state);
+    assertScopeNote(renderLookup({ ...lookup, mode: 'live' }).html, 'live', `live ${state}`);
   }
 });
 
@@ -102,12 +125,30 @@ test('check failures retain scope and distinguish the pilot allowance, local thr
     assert.match(error.html, /SimplyCodes/, code);
     assert.match(error.html, storeScope, code);
     assert.doesNotMatch(error.html, /<time|Last verified|<form/);
+    assertScopeNote(error.html, 'live', code);
+    assertScopeNote(renderLookupError('fixture', code, { pilot: true, retryAfterSeconds: 3 }).html, 'fixture', `fixture ${code}`);
   }
+
+  // Without a usable delay the throttling messages carry no countdown, and the scope note stays.
+  for (const retryAfterSeconds of [undefined, 0, -1, 1.5]) {
+    const limited = renderLookupError('live', 'rate_limited', { retryAfterSeconds });
+    assert.equal(limited.status, 'SimplyCodes is limiting store checks.', String(retryAfterSeconds));
+    assert.equal(limited.delay, 0, String(retryAfterSeconds));
+    assertScopeNote(limited.html, 'live', `rate_limited ${retryAfterSeconds}`);
+    const local = renderLookupError('live', 'too_many_requests', { retryAfterSeconds });
+    assert.equal(local.delay, 0, String(retryAfterSeconds));
+    assertScopeNote(local.html, 'live', `too_many_requests ${retryAfterSeconds}`);
+  }
+  // An unknown code reads as unavailable and keeps the scope note.
+  const unknown = renderLookupError('live', 'made_up');
+  assert.equal(unknown.status, 'The store check is unavailable. You can still visit the retailer.');
+  assertScopeNote(unknown.html, 'live', 'unknown code');
 
   const hosted = renderLookupError('fixture', 'grant');
   assert.match(hosted.status, /Open your access link again/);
   assert.match(hosted.html, /SimplyCodes demonstration with example data/);
   assert.match(hosted.html, storeScope);
+  assertScopeNote(hosted.html, 'fixture', 'hosted grant');
 });
 
 test('a reused result identifies reuse and preserves its original check time', () => {
@@ -118,6 +159,25 @@ test('a reused result identifies reuse and preserves its original check time', (
   assert.match(reused.html, storeScope);
   assert.match(reused.html, /Checked <time datetime="2026-12-02T18:00:00\.000Z">/);
   assert.doesNotMatch(renderLookup(exampleLookup).status, /reused/i);
+
+  // The status line opens with the reuse, then the answer itself.
+  assert.equal(reused.status, 'Previous answer reused. 2 store offers found');
+  assertScopeNote(reused.html, 'fixture', 'reused');
+  // The original check time is shown beside the scope note, ahead of the offers,
+  // not only inside "About this check".
+  const provenance = reused.html.indexOf('<details class="about');
+  const shown = reused.html.slice(0, provenance);
+  assert.match(shown, /<\/p>\s*<p class="checked-at">Checked <time datetime="2026-12-02T18:00:00\.000Z">[^<]+<\/time><\/p>\s*<p class="summary">/);
+  assert.doesNotMatch(about(reused.html), /Checked </);
+  const live = renderLookup({ ...exampleLookup, mode: 'live', reused: true });
+  assert.match(live.status, /^Previous answer reused\. /);
+  assertScopeNote(live.html, 'live', 'live reused');
+  assert.match(live.html.slice(0, live.html.indexOf('<details class="about')), /<p class="checked-at">Checked <time datetime="2026-12-02T18:00:00\.000Z">/);
+
+  // A fresh answer keeps its check time in the provenance section only.
+  const fresh = renderLookup(exampleLookup).html;
+  assert.doesNotMatch(fresh.slice(0, fresh.indexOf('<details class="about')), /Checked </);
+  assert.match(about(fresh), /<p class="checked-at">Checked <time datetime="2026-12-02T18:00:00\.000Z">/);
 });
 
 test('date-only evidence keeps its original precision', () => {
@@ -366,9 +426,14 @@ test('code-free store offers appear with an empty answer and stay hidden in othe
   assert.match(untested.html, /<details class="about" open>/);
   assert.equal(renderLookup({ ...base, state: 'untested', deals: [] }).status, 'Store offers are untested');
 
+  assertScopeNote(empty.html, 'fixture', 'empty with deals');
+  assertScopeNote(untested.html, 'fixture', 'untested with deals');
+  assertScopeNote(renderLookup({ ...base, state: 'empty', mode: 'live' }).html, 'live', 'live empty with deals');
+
   for (const state of ['scoped_negative', 'withheld', 'unresolved'] as const) {
     const { html } = renderLookup({ ...base, state });
     assert.match(html, storeScope, state);
+    assertScopeNote(html, 'fixture', state);
     assert.doesNotMatch(html, /Other store offers|Code-free store offers|Example sale page|<a\b/, state);
   }
 });

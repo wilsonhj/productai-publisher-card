@@ -350,8 +350,14 @@ export function createApp({ mode, deals, cards = defaultCards, now = Date.now, m
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
       if (gate) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+      // Reopening the entry address after a wrong passphrase returns to the gate.
+      if (pilotEntry && readable) {
+        res.writeHead(303, { Location: '/', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
       if (posting ? req.method !== 'POST' : !readable) {
-        res.setHeader('Allow', posting ? 'POST' : 'GET, HEAD');
+        res.setHeader('Allow', pilotEntry ? 'GET, HEAD, POST' : posting ? 'POST' : 'GET, HEAD');
         if (posting) throw new InputError(405);
         res.writeHead(405);
         res.end('Method not allowed');
@@ -366,6 +372,12 @@ export function createApp({ mode, deals, cards = defaultCards, now = Date.now, m
         const returnTo = form.get('returnTo');
         if (form.size !== 2 || passphrase === null || returnTo === null || !pilotPaths.has(returnTo)) throw new InputError(400);
         if (!gate.matches(passphrase.trim())) return showPilotAccess(res, returnTo, true);
+        // A repeated submission from an admitted browser keeps its grant and spends none of the cap.
+        if (gate.admittedGrant(req.headers.cookie)) {
+          res.writeHead(303, { Location: returnTo, 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
         if (pilotGrantsIssued >= pilot.grantLimit) return html(res, 503, pilotFullPage);
         const cookie = gate.issue();
         pilotGrantsIssued++;

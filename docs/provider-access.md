@@ -68,6 +68,8 @@ Counted as outbound HTTP requests, from `src/deals/live.ts` and observed runs:
 | First check after the server starts (opens a session: initialize, initialized, the standing stream, tool discovery, then the lookup and the store check) | about 6 |
 | A further check while the session is open, with no reusable answer | 2 |
 | A check that reuses a stored answer | 0 |
+| A check while the server holds lookups after a provider rate limit | 0 |
+| A check that times out | Only the requests already sent, with no cancellation request. If the session was still being opened and the provider had issued a session id, one more: the `DELETE` that ends that session. |
 | A feedback report | 1 |
 | Stopping the server (ends the session) | 1 |
 
@@ -90,7 +92,7 @@ Node's built-in `fetch` ignores `HTTPS_PROXY` unless `NODE_USE_ENV_PROXY=1` is s
 | What the card shows | Likely cause | What to do |
 |---|---|---|
 | "Store checks require SimplyCodes access." (HTTP 403, `access`) | No key, a rejected key, or the account lacks the deals tools | Check `AXIOMS_API_KEY` is set for the server process and the account is approved. |
-| "SimplyCodes is limiting store checks." with a wait in seconds when the provider gives one (HTTP 429, `rate_limited`) | The provider's burst or daily cap | Wait for the stated delay. If it is the daily cap, it lifts at 00:00 UTC. |
+| "SimplyCodes is limiting store checks." with a wait in seconds when the provider gives one (HTTP 429, `rate_limited`) | The provider's burst or daily cap | Wait for the stated delay. If it is the daily cap, it lifts at 00:00 UTC. After a rate limit the server holds lookups until the provider's delay has passed, or for 30 seconds when the provider gave none. Until then it answers every check that needs the provider with `rate_limited` and the remaining seconds, and sends nothing, so checking again early costs no calls. The hold is per process, keeps the longest delay the provider asked for, and ends by time alone or on a restart. |
 | "This pilot has used its store checks for now. You can still visit the retailer." (HTTP 429, `pilot_budget_exhausted`) | The process reached `PILOT_REQUEST_LIMIT` | Restart with a new allowance if the ledger permits. |
 | "The store check is unavailable. You can still visit the retailer." (HTTP 502 or 504, `unavailable`) | Timeout after 10 seconds, a malformed answer, or an expired provider session | Check once more; an expired session is reopened on the next check. |
 

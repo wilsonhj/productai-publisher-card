@@ -15,7 +15,13 @@ function wholeNumber(env: NodeJS.ProcessEnv, name: string, minimum: number, fall
 export function pilotSettings(env: NodeJS.ProcessEnv, mode: SourceMode, hosted?: Hosted): {
   pilot?: Pilot; budget?: PilotBudget;
 } {
-  if (env.PILOT_MODE === undefined || env.PILOT_MODE === '0') return {};
+  if (env.PILOT_MODE === undefined) {
+    // Pilot settings without the switch would start a hosted server with no request ceiling and no guest cap.
+    const stray = ['PILOT_REQUEST_LIMIT', 'PILOT_FEEDBACK_LIMIT', 'PILOT_GRANT_LIMIT', 'PILOT_OPERATOR_TOKEN'].find(name => env[name]);
+    if (stray) throw new Error(stray + ' is set but PILOT_MODE is not. Set PILOT_MODE=1 for a pilot run, or PILOT_MODE=0 to run without it');
+    return {};
+  }
+  if (env.PILOT_MODE === '0') return {};
   if (env.PILOT_MODE !== '1') throw new Error('PILOT_MODE must be 0 or 1');
   if (!hosted) throw new Error('Pilot mode requires PUBLIC_HOST and ACCESS_TOKEN');
   if (hosted.token !== hosted.token.trim()) throw new Error('ACCESS_TOKEN must have no surrounding whitespace in pilot mode');

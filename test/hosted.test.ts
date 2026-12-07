@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { createApp } from '../src/app.ts';
 import { DealsError, type Deals } from '../src/contract.ts';
 import { expectedCheckout } from './fixtures/checkout.ts';
-import { scarlett, startApp } from './fixtures/http.ts';
+import { rawRequest, scarlett, startApp } from './fixtures/http.ts';
 
 const host = 'cards.example.com';
 const token = 'synthetic-access-token-0123456789';
@@ -90,6 +92,7 @@ test('B6 the access link sets a strict, secure, script-hidden grant and redirect
   const page = await get('/cards/scarlett-2i2', { Cookie: cookie });
   assert.equal(page.status, 200);
   assert.match(page.body, /Scarlett 2i2/);
+  assert.doesNotMatch(page.body, /data-pilot/, 'outside the pilot an expired grant points to the access link');
   assert.equal(page.headers['strict-transport-security'], 'max-age=31536000');
   const reader = page.headers['set-cookie'];
   assert(reader && reader.length === 1);
@@ -371,6 +374,7 @@ test('C1 pilot grants are secure and Lax, expire, and count toward a process-wid
   const page = await get(cardPath, { Cookie: grant });
   assert.equal(page.status, 200);
   assert.match(page.body, /Scarlett 2i2/);
+  assert.match(page.body, /data-pilot="true"/, 'a pilot guest whose grant expires is asked for the passphrase');
   const reader = page.headers['set-cookie']![0];
   assert.match(reader, /^reader=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Secure$/);
   for (const path of ['/style.css', '/client.js']) assert.equal((await get(path, { Cookie: grant })).status, 200);
@@ -395,6 +399,77 @@ test('C1 pilot grants are secure and Lax, expire, and count toward a process-wid
   for (const secret of [token, grant.split('=')[1], reader.match(/^reader=([^;]+)/)![1]]) {
     assert(!lines.join('\n').includes(secret));
   }
+});
+
+test('C1 an admitted guest who submits the passphrase again keeps their grant and spends no other', async (t) => {
+  const { clock, enter, get, admit } = await startPilot(t, {
+    pilot: { operatorToken, grantLimit: 3, feedbackEnabled: true },
+  });
+  const cookie = await admit();
+  for (const returnTo of [cardPath, cardPath, '/', cardPath]) {
+    const again = await enter(token, returnTo, { Cookie: cookie });
+    assert.equal(again.status, 303, returnTo);
+    assert.equal(again.headers.location, returnTo);
+    assert.equal(again.headers['cache-control'], 'no-store');
+    assert.equal(again.headers['set-cookie'], undefined);
+    assert.equal(again.body, '');
+  }
+  assert.equal((await get(cardPath, { Cookie: cookie })).status, 200);
+  const wrong = await enter('incorrect passphrase', cardPath, { Cookie: cookie });
+  assert.equal(wrong.status, 401);
+  assert.match(wrong.body, /did not match/);
+  assert.equal(wrong.headers['set-cookie'], undefined);
+
+  // An unknown or expired grant is no grant: each of these spends one.
+  const unknown = await enter(token, cardPath, { Cookie: 'access=' + '0'.repeat(64) });
+  assert.equal(unknown.status, 303);
+  assert.match(unknown.headers['set-cookie']![0], /^access=[0-9a-f]{64}; /);
+  clock.time = start + 12 * hours;
+  assert.equal((await get(cardPath, { Cookie: cookie })).status, 401);
+  const renewed = await enter(token, cardPath, { Cookie: cookie });
+  assert.equal(renewed.status, 303);
+  const fresh = renewed.headers['set-cookie']![0].split(';', 1)[0];
+  assert.notEqual(fresh, cookie);
+  assert.equal((await get(cardPath, { Cookie: fresh })).status, 200);
+  for (const stale of [cookie, 'access=not-a-grant', '']) {
+    assert.equal((await enter(token, cardPath, stale ? { Cookie: stale } : {})).status, 503, stale);
+  }
+});
+
+test('C1 reopening the pilot entry address goes back through the gate instead of a method error', async (t) => {
+  const { app, get, admit } = await startPilot(t);
+  for (const method of ['GET', 'HEAD']) {
+    const response = await app.raw('/pilot/access', { method, headers: { Host: host } });
+    assert.equal(response.status, 303, method);
+    assert.equal(response.headers.location, '/');
+    assert.equal(response.headers['cache-control'], 'no-store');
+    assert.equal(response.headers['set-cookie'], undefined);
+    assert.equal(response.body, '');
+  }
+  const cookie = await admit();
+  const admitted = await get('/pilot/access', { Cookie: cookie });
+  assert.equal(admitted.status, 303);
+  assert.equal(admitted.headers.location, '/');
+  assert.equal((await get('/pilot/access', { Host: 'other.example' })).status, 403);
+  for (const method of ['PUT', 'DELETE']) {
+    const response = await app.raw('/pilot/access', { method, headers: { Host: host } });
+    assert.equal(response.status, 405, method);
+    assert.equal(response.headers.allow, 'GET, HEAD, POST');
+  }
+});
+
+test('B6 outside the pilot the entry address is an ordinary unknown page', async (t) => {
+  const { app, get, grant } = await startHosted(t);
+  const denied = await get('/pilot/access');
+  assert.equal(denied.status, 401);
+  assert.match(denied.body, /Open the access link you were sent/);
+  const { cookie } = await grant();
+  assert.equal((await get('/pilot/access', { Cookie: cookie })).status, 404);
+  const posted = await app.raw('/pilot/access', { method: 'POST', headers: { Host: host, Origin: origin, Cookie: cookie } });
+  assert.equal(posted.status, 405);
+  assert.equal(posted.headers.allow, 'GET, HEAD');
+  const local = await startApp(t, { mode: 'fixture', deals: recordCalls().deals });
+  assert.equal((await local.request('/pilot/access')).status, 404);
 });
 
 test('C1 pilot metrics accept only the operator bearer and leave health public', async (t) => {
@@ -507,4 +582,114 @@ test('pilot comparison keeps the requested card through admission and makes no p
   assert.match(page.body, /Compare buying options for Focusrite Scarlett 2i2/);
   assert.equal((await pilot.get('/cards/missing/compare', headers)).status, 404);
   assert.deepEqual(pilot.lookups, []);
+});
+
+const pilotEnv = { PUBLIC_HOST: host, ACCESS_TOKEN: token, PILOT_MODE: '1', PILOT_OPERATOR_TOKEN: operatorToken };
+const providerKey = 'synthetic-provider-key-0123456789';
+
+async function freePort() {
+  const probe = createNetServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address() as AddressInfo;
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+// Runs src/server.ts as the pilot runs it, configured only through the environment.
+async function startServer(t: TestContext, env: Record<string, string>) {
+  const port = await freePort();
+  const child = spawn(process.execPath, ['src/server.ts'], { env: { PATH: process.env.PATH, PORT: String(port), ...env } });
+  t.after(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill();
+    await once(child, 'exit');
+  });
+  let output = '';
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      output += chunk;
+      if (output.includes('Listening')) resolve();
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
+    child.once('exit', (code) => reject(new Error(`the server exited with ${code}: ${output}`)));
+  });
+  const request = (path: string, { method = 'GET', headers = {}, body }: { method?: string; headers?: Record<string, string>; body?: string } = {}) =>
+    rawRequest(port, path, { method, body, headers: { Host: host, ...headers } });
+  const enter = (passphrase = token) => request('/pilot/access', {
+    method: 'POST', body: new URLSearchParams({ passphrase, returnTo: cardPath }).toString(),
+    headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded' },
+  });
+  return { request, enter };
+}
+
+test('C1 the server started with PILOT_MODE=1 asks for the passphrase and applies the pilot settings', { timeout: 20_000 }, async (t) => {
+  const { request, enter } = await startServer(t, { ...pilotEnv, PILOT_GRANT_LIMIT: '1' });
+  for (const path of [cardPath, `${cardPath}?access=${token}`]) {
+    const page = await request(path);
+    assert.equal(page.status, 401, path);
+    assert.match(page.body, /<form method="post" action="\/pilot\/access">/);
+    assert.equal(page.headers['set-cookie'], undefined);
+  }
+  assert.equal((await enter('incorrect passphrase')).status, 401);
+  const entry = await enter();
+  assert.equal(entry.status, 303);
+  assert.equal(entry.headers.location, cardPath);
+  assert.match(entry.headers['set-cookie']![0], /; SameSite=Lax$/);
+  const cookie = entry.headers['set-cookie']![0].split(';', 1)[0];
+  const card = await request(cardPath, { headers: { Cookie: cookie } });
+  assert.equal(card.status, 200);
+  assert.match(card.body, /data-pilot="true"/);
+  assert.equal((await request('/api/metrics', { headers: { Authorization: `Bearer ${operatorToken}` } })).status, 200);
+  assert.equal((await enter()).status, 503, 'PILOT_GRANT_LIMIT reaches the app');
+});
+
+test('C2 the server gives the live adapter the pilot request ceiling, so a zero allowance sends nothing', { timeout: 20_000 }, async (t) => {
+  // Outbound requests from the server process go to this local proxy, which only counts them.
+  let outbound = 0;
+  const trap = createNetServer((socket) => { outbound++; socket.destroy(); }).listen(0, '127.0.0.1');
+  await once(trap, 'listening');
+  t.after(() => new Promise((resolve) => trap.close(resolve)));
+  const proxy = `http://127.0.0.1:${(trap.address() as AddressInfo).port}`;
+  const { request, enter } = await startServer(t, {
+    ...pilotEnv, DEALS_MODE: 'live', AXIOMS_API_KEY: providerKey, PILOT_REQUEST_LIMIT: '0',
+    NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: proxy, HTTP_PROXY: proxy,
+  });
+  const cookie = (await enter()).headers['set-cookie']![0].split(';', 1)[0];
+  const check = await request('/api/offers/check', {
+    method: 'POST', body: JSON.stringify({ cardId: scarlett }),
+    headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
+  });
+  assert.equal(check.status, 429);
+  assert.deepEqual(JSON.parse(check.body), { mode: 'live', error: 'pilot_budget_exhausted' });
+  const metrics = await request('/api/metrics', { headers: { Authorization: `Bearer ${operatorToken}` } });
+  assert.deepEqual(JSON.parse(metrics.body).pilotBudget, { limit: 0, dispatched: 0, remaining: 0, feedbackLimit: 0, feedbackDispatched: 0 });
+  assert.equal(outbound, 0);
+});
+
+test('C1 the server refuses to start a pilot or Vercel run it cannot keep safe', { timeout: 20_000 }, async () => {
+  const preview = { VERCEL: '1', VERCEL_URL: 'preview.example' };
+  const cases: [Record<string, string>, RegExp][] = [
+    [{ PILOT_MODE: 'yes' }, /PILOT_MODE must be 0 or 1/],
+    [{ PILOT_MODE: '1', PILOT_OPERATOR_TOKEN: operatorToken }, /Pilot mode requires PUBLIC_HOST and ACCESS_TOKEN/],
+    [{ ...pilotEnv, PILOT_OPERATOR_TOKEN: token }, /PILOT_OPERATOR_TOKEN must be distinct/],
+    [{ ...pilotEnv, DEALS_MODE: 'live' }, /Live pilot requires a separate AXIOMS_API_KEY/],
+    [{ ...pilotEnv, DEALS_MODE: 'live', AXIOMS_API_KEY: providerKey }, /PILOT_REQUEST_LIMIT/],
+    [{ ...preview, DEALS_MODE: 'live', AXIOMS_API_KEY: providerKey }, /fixture preview only/],
+    [{ ...preview, PUBLIC_HOST: host, ACCESS_TOKEN: token }, /fixture preview only/],
+    [{ ...preview, ...pilotEnv }, /fixture preview only/],
+    [{ VERCEL: '1', VERCEL_URL: 'https://preview.example' }, /isolated HTTPS fixture host/],
+  ];
+  await Promise.all(cases.map(([env, message]) => new Promise<void>((resolve, reject) => {
+    execFile(process.execPath, ['src/server.ts'], { env: { PATH: process.env.PATH, PORT: '1', ...env }, timeout: 15_000 }, (error, stdout, stderr) => {
+      try {
+        assert(error, `${JSON.stringify(Object.keys(env))} must not start`);
+        assert.match(stderr, message);
+        assert.doesNotMatch(stdout, /Listening/);
+        for (const secret of [token, operatorToken, providerKey]) assert(!(stdout + stderr).includes(secret), 'no secret is printed');
+        resolve();
+      } catch (failure) {
+        reject(failure);
+      }
+    });
+  })));
 });

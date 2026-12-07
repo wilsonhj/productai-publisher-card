@@ -13,14 +13,19 @@ const lookupTool = 'axioms_resolve_checkout';
 const reportTool = 'report_code_outcome';
 // Optional: called only when discovery saw it. Its answer never decides the checkout answer.
 const verificationTool = 'get_merchant_verification';
+// Without a provider delay, 30 seconds stops a burst of checks from spending the allowance on a
+// throttled provider, yet a reader who waits a moment before checking again still reaches it.
+const defaultRateHoldSeconds = 30;
 type Session = { client: Client; transport: StreamableHTTPClientTransport; tools: Set<string> };
 
 export function createLiveDeals(
   apiKey: string | undefined,
-  { fetch: fetchProvider = globalThis.fetch, timeoutMs = 10_000, budget }:
-    { fetch?: typeof fetch; timeoutMs?: number; budget?: PilotBudget } = {},
+  { fetch: fetchProvider = globalThis.fetch, timeoutMs = 10_000, budget, now = Date.now }:
+    { fetch?: typeof fetch; timeoutMs?: number; budget?: PilotBudget; now?: () => number } = {},
 ): MerchantDeals {
   const credential = apiKey?.trim();
+  // After the provider rate-limits a lookup, no lookup is sent before this time.
+  let lookupsHeldUntil = 0;
   const deadlines = new AsyncLocalStorage<AbortSignal>();
   const feedbackDispatch = new AsyncLocalStorage<() => void>();
   let connection: Promise<Session> | undefined;
@@ -28,11 +33,18 @@ export function createLiveDeals(
 
   // SDK request cancellation and the HTTP request need the same deadline. The
   // transport's own signal also aborts all HTTP requests when its session closes.
+  // The timer starts inside the deadline's context, so the cancellation notice
+  // the SDK sends from its abort handler sees the expired deadline and is never
+  // dispatched: a timed-out tool call spends nothing further. An open abandoned after the
+  // session is negotiated still sends its one DELETE, under releaseSession's own deadline.
   async function withDeadline<T>(milliseconds: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), milliseconds);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await deadlines.run(controller.signal, run, controller.signal);
+      return await deadlines.run(controller.signal, () => {
+        timer = setTimeout(() => controller.abort(), milliseconds);
+        return run(controller.signal);
+      });
     } finally {
       clearTimeout(timer);
     }
@@ -65,8 +77,9 @@ export function createLiveDeals(
       reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 0, maxReconnectionDelay: 0, reconnectionDelayGrowFactor: 1 },
       fetch: async (url, init) => {
         const deadline = deadlines.getStore();
-        const signals = [deadline, init?.signal].filter(s => s != null);
-        const requestSignal = AbortSignal.any(signals);
+        // Every request must run under a deadline. One made outside any is refused unsent.
+        if (!deadline) throw new DealsError(504, 'unavailable');
+        const requestSignal = AbortSignal.any(init?.signal ? [deadline, init.signal] : [deadline]);
         requestSignal.throwIfAborted();
         // Attribute the outcome POST to its reservation. Other SDK requests
         // in this context, such as cancellation, use only the general limit.
@@ -152,9 +165,10 @@ export function createLiveDeals(
 
   // An optional tool that discovery did not list is never called: the call fails before any request.
   // The caller starts the required call first, so `connection` is set when an optional call starts.
-  async function call(name: string, args: Record<string, unknown>, markFeedbackDispatched?: () => void, optional = false) {
+  async function call(name: string, args: Record<string, unknown>, markFeedbackDispatched?: () => void,
+    optional = false, deadline?: AbortSignal) {
     if (!credential) throw new DealsError(403, 'access');
-    return withDeadline(timeoutMs, async signal => {
+    const attempt = async (signal: AbortSignal) => {
       if (closed) throw new DealsError(502, 'unavailable');
       // An optional call rides on the session a required call already opened or is opening.
       // It neither opens one nor keeps an open alive: when the required call gives up, so does it.
@@ -194,7 +208,8 @@ export function createLiveDeals(
         }
         throw new DealsError(502, 'unavailable');
       }
-    });
+    };
+    return deadline ? attempt(deadline) : withDeadline(timeoutMs, attempt);
   }
 
   // Fails soft: a refusal, a pilot budget refusal, a timeout or a malformed record is null.
@@ -208,13 +223,28 @@ export function createLiveDeals(
   }
 
   async function lookupMerchant(merchant: string) {
+    const held = lookupsHeldUntil - now();
+    if (held > 0) throw new DealsError(429, 'rate_limited', Math.ceil(held / 1000));
     // Both run on the same session under their own deadlines, so the store check can delay
     // the answer only up to the checkout's own deadline. The checkout call is started first,
     // so its request goes out first. A checkout failure is reported at once.
     const checkout = call(lookupTool, { merchant, limit: 3 });
     const store = verifyStore(merchant);
-    const result = await checkout;
-    const answer = mapCheckout(merchant, result.payload, result.isError);
+    let answer;
+    try {
+      // The provider reports a rate limit either as an HTTP 429 or as a refusal inside the tool
+      // result, which mapCheckout raises. Both start the hold.
+      const result = await checkout;
+      answer = mapCheckout(merchant, result.payload, result.isError);
+    } catch (error) {
+      if (error instanceof DealsError && error.code === 'rate_limited') {
+        // Lookups for other stores can be in flight together and answer in any order. The hold
+        // keeps the longest delay the provider asked for and ends by time alone: neither a later
+        // success nor a later, shorter delay may end it early.
+        lookupsHeldUntil = Math.max(lookupsHeldUntil, now() + 1000 * (error.retryAfterSeconds ?? defaultRateHoldSeconds));
+      }
+      throw error;
+    }
     return { ...answer, store: await store };
   }
 
@@ -222,12 +252,16 @@ export function createLiveDeals(
     lookupMerchant,
     async lookup(card) { return projectCheckout(card, await lookupMerchant(card.merchant)); },
     async report(merchant, codeRef, outcome) {
-      async function submit(markDispatched?: () => void) {
-        const { payload: receipt, isError } = await call(reportTool, { merchant, code_ref: codeRef, outcome }, markDispatched);
+      async function submit(markDispatched?: () => void, deadline?: AbortSignal) {
+        const { payload: receipt, isError } = await call(reportTool, { merchant, code_ref: codeRef, outcome },
+          markDispatched, false, deadline);
         if (isError) throw refusalError(refusal(receipt));
         verifyReceipt(receipt, merchant, codeRef, outcome);
       }
-      return budget ? budget.withFeedback(submit) : submit();
+      // One deadline covers both any wait for a feedback place and the outcome call.
+      return budget
+        ? withDeadline(timeoutMs, deadline => budget.withFeedback(mark => submit(mark, deadline), deadline))
+        : submit();
     },
     async close() {
       closed = true;

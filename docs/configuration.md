@@ -161,9 +161,10 @@ For the access link, use characters that need no URL encoding. `openssl rand -he
 | Empty | Refused, with the first error below. |
 | Invalid | `PILOT_MODE must be 0 or 1` |
 | Invalid, `1` without hosted mode | `Pilot mode requires PUBLIC_HOST and ACCESS_TOKEN` |
+| Invalid, unset while another pilot setting is set | `<NAME> is set but PILOT_MODE is not. Set PILOT_MODE=1 for a pilot run, or PILOT_MODE=0 to run without it`, where `<NAME>` is the first of `PILOT_REQUEST_LIMIT`, `PILOT_FEEDBACK_LIMIT`, `PILOT_GRANT_LIMIT` and `PILOT_OPERATOR_TOKEN` that is set |
 | Needed by | Pilot. |
 
-When `PILOT_MODE` is unset or `0`, none of the other `PILOT_*` variables is read. A mistake in them goes unnoticed until pilot mode is turned on.
+When `PILOT_MODE` is unset and any of `PILOT_REQUEST_LIMIT`, `PILOT_FEEDBACK_LIMIT`, `PILOT_GRANT_LIMIT` or `PILOT_OPERATOR_TOKEN` is set to a non-empty value, the server refuses to start, so pilot settings left in place without the switch never start a hosted server with no request ceiling and no guest cap. When `PILOT_MODE=0`, none of the other `PILOT_*` variables is read. A mistake in them goes unnoticed until pilot mode is turned on.
 
 ### `PILOT_OPERATOR_TOKEN`
 
@@ -181,14 +182,14 @@ When `PILOT_MODE` is unset or `0`, none of the other `PILOT_*` variables is read
 
 | | |
 |---|---|
-| Purpose | The number of admissions the process will issue. Each correct passphrase entry uses one. |
+| Purpose | The number of admissions the process will issue. Each correct passphrase entry from a browser without a valid grant uses one. |
 | Allowed | A whole number, 1 or more, written in digits only. |
 | Default | `25` |
 | Empty | Refused, with the error below. |
 | Invalid | `PILOT_GRANT_LIMIT must be a whole number of at least 1` |
 | Needed by | Optional in pilot, fixture and live. |
 
-The count never goes down while the process runs. An expired admission does not free a place, and a guest who enters the passphrase on two devices uses two. When the limit is reached the next correct entry gets HTTP 503 and a page headed **Pilot session is full**. The metrics do not report how many admissions have been issued.
+The count never goes down while the process runs. An expired admission does not free a place, and a guest who enters the passphrase on two devices uses two. A guest who enters it again in a browser that still holds a valid grant keeps that grant and uses no place. A browser whose grant has expired, or whose `access` cookie is unknown or malformed, uses a new one. When the limit is reached the next correct entry from a browser without a valid grant gets HTTP 503 and a page headed **Pilot session is full**. A guest already admitted who enters the passphrase again is redirected as usual. The metrics do not report how many admissions have been issued.
 
 ### `PILOT_REQUEST_LIMIT`
 
@@ -357,6 +358,7 @@ FIXTURE_LISTEN_ALL=1
 | Combination | Startup error |
 |---|---|
 | `PUBLIC_HOST` without `ACCESS_TOKEN`, or the reverse | `PUBLIC_HOST and ACCESS_TOKEN must be set together, or both left unset` |
+| `PILOT_MODE` unset, and `PILOT_REQUEST_LIMIT`, `PILOT_FEEDBACK_LIMIT`, `PILOT_GRANT_LIMIT` or `PILOT_OPERATOR_TOKEN` set to a non-empty value | `<NAME> is set but PILOT_MODE is not. Set PILOT_MODE=1 for a pilot run, or PILOT_MODE=0 to run without it`, naming the first of the four that is set |
 | `PILOT_MODE=1` without `PUBLIC_HOST` and `ACCESS_TOKEN` | `Pilot mode requires PUBLIC_HOST and ACCESS_TOKEN` |
 | `PILOT_MODE=1` and `ACCESS_TOKEN` with a space at either end | `ACCESS_TOKEN must have no surrounding whitespace in pilot mode` |
 | `PILOT_MODE=1` and `PILOT_OPERATOR_TOKEN` missing, shorter than 24 characters, or equal to `ACCESS_TOKEN` | `PILOT_OPERATOR_TOKEN must be distinct from ACCESS_TOKEN and at least 24 characters` |
@@ -378,7 +380,7 @@ These start without an error.
 | `DEALS_MODE=live` with no `AXIOMS_API_KEY`, outside pilot mode | Every store check answers 403 `access`. No provider request is made. |
 | `FIXTURE_LISTEN_ALL=1` with `DEALS_MODE=live` and no hosted settings | The setting is ignored. The server listens on `127.0.0.1` only, so a container's published port reaches nothing. |
 | `VERCEL=1` with no `VERCEL_URL` | The server answers loopback host names only. Public requests get 403. |
-| `PILOT_*` settings with `PILOT_MODE` unset or `0` | They are ignored and not validated. |
+| `PILOT_*` settings with `PILOT_MODE=0` | They are ignored and not validated. |
 | `PILOT_REQUEST_LIMIT` or `PILOT_FEEDBACK_LIMIT` in pilot fixture mode | They are ignored and not validated. |
 | `PILOT_REQUEST_LIMIT` from 1 to 4 | The allowance is spent on session setup and no guest gets an answer. See below. |
 | `NODE_USE_ENV_PROXY=1` in `.env` | Node ignores it there. |
@@ -437,7 +439,6 @@ To rotate a secret, change the value and restart. A restart also ends every admi
 | `POST` `tools/list` | Same. One per page of the provider's tool list | 1 or more | test, for one page. More pages: code reading only |
 | `POST` `tools/call`, lookup | Each store check that is not served from a stored answer | 1 | test |
 | `POST` `tools/call`, report | Each guest feedback report. It also counts against `PILOT_FEEDBACK_LIMIT` | 1 | test |
-| `POST` `notifications/cancelled` | After a call passes its 10-second deadline | 1 | local run against a stub. No test covers it |
 | `DELETE` | At shutdown, to end the session. Also after a session open fails part-way | 1 | test, for shutdown. Local run against a stub, for a failed open |
 
 The test is `a pilot charges for setup, discovery, lookup, standing GET, and DELETE` in `test/deals.test.ts`. It shows 5 requests after the first check and 6 after shutdown.
@@ -447,6 +448,8 @@ So:
 - The **first** check costs **5** requests: four to open the session and one for the lookup.
 - Each **later** check that reaches the provider costs **1**.
 - A check served from a stored answer costs **0**. With reuse on, so does a second check for the same store that arrives while the first is still in flight.
+- A check made while the server holds lookups after a provider rate limit costs **0**. The server answers it with 429 `rate_limited` and sends nothing. See [provider access](provider-access.md#when-a-live-check-fails).
+- A call that passes its 10-second deadline costs only the requests already sent. No `notifications/cancelled` request follows. The one exception is a session that is still being opened when the deadline passes: once the provider has issued a session id, the server ends that session with one `DELETE`, under its own one-second deadline, and in a pilot that `DELETE` counts against the allowance. The test is `an abandoned discovery can still terminate its negotiated remote session` in `test/session.test.ts`.
 - A **feedback report** costs **1**.
 - A clean **shutdown** costs **1**.
 
@@ -456,7 +459,6 @@ These cost more than one request:
 
 | Event | Cost | Confirmed by |
 |---|---|---|
-| A call that times out | 2: the call and the cancellation | local run against a stub |
 | The provider drops the session, then the next call | 5: four to reopen and the call. The lost session gets no `DELETE` | test |
 | The key lacks one of the two tools | 5 on **every** check: four to open, one `DELETE`, and the guest sees an access error | local run against a stub |
 
@@ -478,15 +480,15 @@ The first lookup needs five requests. With a limit of 1, 2, 3 or 4, the server s
 Add up:
 
 1. **4** for opening the session.
-2. **1 for each fresh lookup.** With the default `LOOKUP_CACHE_SECONDS=900` and one store, that is at most one every 15 minutes. A shorter provider lifetime, or errors, add more: errors are not stored, so each retry is a new request.
+2. **1 for each fresh lookup.** With the default `LOOKUP_CACHE_SECONDS=900` and one store, that is at most one every 15 minutes. A shorter provider lifetime, or errors, add more: errors are not stored, so each retry is a new request, except a retry during the hold after a provider rate limit, which sends nothing.
 3. **1 for each feedback report** you allow, up to `PILOT_FEEDBACK_LIMIT`.
 4. **1** for the shutdown.
-5. **A reserve** for the costly events above: 5 for each session reopen, 1 extra for each timeout.
+5. **A reserve** for the costly events above: 5 for each session reopen.
 
-An example, not a recommendation: a 90-minute session, one store, the default cache, five feedback reports, and a reserve for one reopen and two timeouts.
+An example, not a recommendation: a 90-minute session, one store, the default cache, five feedback reports, and a reserve for one reopen.
 
 ```text
-4 setup + 6 lookups + 5 reports + 1 shutdown + 5 reopen + 2 timeouts = 23
+4 setup + 6 lookups + 5 reports + 1 shutdown + 5 reopen = 21
 ```
 
 Then check that number against what the provider account can afford.

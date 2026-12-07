@@ -254,8 +254,8 @@ test('concurrent lookups for one merchant share a single provider call', async (
   assert.deepEqual(lookups, ['example.com']);
   assert.equal(a.checkedAt, '2026-12-05T10:00:02.000Z');
   assert.equal(a.reused, undefined);
-  assert.deepEqual(b, { ...a, reused: true });
-  assert.deepEqual(c, { ...a, reused: true });
+  assert.deepEqual(b, a);
+  assert.deepEqual(c, a);
   assert.notEqual(b, a);
   assert.notEqual(b.offers, a.offers);
   // Each caller answered by a call it did not start counts as one reuse.
@@ -263,6 +263,33 @@ test('concurrent lookups for one merchant share a single provider call', async (
   assert.deepEqual(await cached.lookup(cardFor('example.com')), { ...a, reused: true });
   assert.deepEqual(lookups, ['example.com']);
   assert.deepEqual(reused, ['card:Example.com', 'card:example.com', 'card:example.com']);
+});
+
+test('a caller who joins an in-flight lookup gets the live answer, not one marked reused', async () => {
+  const time = clock();
+  const reused: string[] = [];
+  const held = pending();
+  const { deals, lookups } = adapter(() => held.promise);
+  const cached = cachedDeals(deals, { seconds: 900, now: time.now, onReuse: id => reused.push(id) });
+
+  const both = [cached.lookup(cardFor('example.com', 'first')), cached.lookup(cardFor('example.com', 'second'))];
+  await new Promise(resolve => setImmediate(resolve));
+  time.advance(2_000);
+  held.resolve(answer('example.com'));
+  const [a, b] = await Promise.all(both);
+  assert.deepEqual(lookups, ['example.com']);
+  assert.notEqual(a.reused, true);
+  assert.notEqual(b.reused, true);
+  assert.equal(a.checkedAt, '2026-12-05T10:00:02.000Z');
+  assert.equal(b.checkedAt, a.checkedAt);
+  // The joined call spent no provider request, so the reuse metric still counts it.
+  assert.deepEqual(reused, ['second']);
+
+  time.advance(60_000);
+  const later = await cached.lookup(cardFor('example.com', 'later'));
+  assert.equal(later.reused, true);
+  assert.equal(later.checkedAt, a.checkedAt);
+  assert.deepEqual(lookups, ['example.com']);
 });
 
 test('two cards that share a store share its answer, and each reuse names the card that asked', async () => {

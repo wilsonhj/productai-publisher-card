@@ -65,9 +65,9 @@ Expected output of `npm test`, shortened:
 {"operation":"lookup","durationMs":2,"state":"offers","status":200}
 ...
 ✔ an abandoned discovery can still terminate its negotiated remote session (100.992699ms)
-ℹ tests 207
+ℹ tests 236
 ℹ suites 0
-ℹ pass 207
+ℹ pass 236
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
@@ -94,13 +94,13 @@ CI needs no secret and makes no provider call. It does not build the Docker imag
 | File | Tests | ID prefixes | Behavior it guards |
 |---|---|---|---|
 | `test/cache.test.ts` | 22 | none | Answer reuse (`src/deals/cache.ts`): the lifetime and its exact boundary, one stored answer per store, errors never stored, concurrent checks sharing one provider call, each caller getting its own copy, `0` turning reuse off. |
-| `test/deals.test.ts` | 36 (43 with subtests) | B2, B3 | The live MCP client and answer mapping (`src/deals/live.ts`, `src/deals/result.ts`) through a stubbed transport: tool discovery, the lookup request, verdict-to-state mapping, rejection of malformed answers, accepted spellings of the store domain, error codes without retries, the single deadline, the pilot request allowance, feedback receipts, offer terms and code-free store offers. |
+| `test/deals.test.ts` | 36 (43 with subtests) | B2, B3 | The live MCP client and answer mapping (`src/deals/live.ts`, `src/deals/result.ts`) through a stubbed transport: tool discovery, the lookup request, verdict-to-state mapping, rejection of malformed answers, accepted spellings of the store domain, error codes without retries, the hold after a rate limit, the single deadline with no cancellation request after it, the pilot request allowance, the wait for a feedback place, feedback receipts, offer terms and code-free store offers. |
 | `test/feedback.test.ts` | 4 | none | Feedback tokens (`src/feedback.ts`): bound to one reader, expire after 30 minutes, at most one provider write, replayed and conflicting submissions. |
-| `test/hosted.test.ts` | 19 | B6, C1, C2 | The hosted gate: host and origin checks, the access link, grants and their 12-hour expiry, `Secure` cookies, startup refusals. The pilot profile: passphrase form, grant limit, operator-only metrics, per-grant write limit, feedback ceiling. One test without an ID covers the fixture preview host. |
+| `test/hosted.test.ts` | 19 | B6, C1, C2 | The hosted gate: host and origin checks, the access link, grants and their 12-hour expiry, `Secure` cookies, startup refusals. The pilot profile: passphrase form, a repeated passphrase from an admitted browser, a `GET` of the entry address, grant limit, operator-only metrics, per-grant write limit, feedback ceiling. One test without an ID covers the fixture preview host. |
 | `test/http.test.ts` | 8 | A1, A6, B5 | Routes and methods, rejection of bad input before any lookup, the 4096-byte body limit, cross-origin refusal, the card index and card pages. |
 | `test/metrics.test.ts` | 7 | B4 | Per-card counts for checks, reuse, feedback and clicks, validation of click events, the log line format, and that no shopper identifier reaches the counts or the log. |
 | `test/milestone.test.ts` | 9 (20 with subtests) | A3, A4, A5, A7, A8 | End-to-end acceptance over HTTP with a stubbed adapter: offer order and links, every evidence state, error codes staying in live mode, token scope, and exactly one write per confirmed outcome. |
-| `test/pilot-settings.test.ts` | 4 | none | Pilot startup rules (`src/pilot.ts`): `PILOT_MODE` values, distinct passphrase, operator token and provider key, whole-number limits, and a fixture pilot that needs no key. |
+| `test/pilot-settings.test.ts` | 4 | none | Pilot startup rules (`src/pilot.ts`): `PILOT_MODE` values, pilot settings set without `PILOT_MODE`, distinct passphrase, operator token and provider key, whole-number limits, and a fixture pilot that needs no key. |
 | `test/reader.test.ts` | 43 (50 with subtests) | none | The page HTML and the browser script's rendering functions, run in Node without a browser: wording for each state and error, escaping of provider text, links, offer terms, dates and time zones, the reuse line, the feedback form, click counting. |
 | `test/session.test.ts` | 7 | none | The shared MCP session: calls that arrive while it is opening, per-call deadlines, an abandoned open, the standing event stream, bounded cleanup. Uses real timers and is the slowest file (about 2.3 s). |
 | `test/fixtures/http.ts` | helper | | Starts the application on a free loopback port and sends requests to it. See section 3. |
@@ -890,14 +890,24 @@ In a pilot, a guest enters a passphrase in a form instead of following an access
      --data-urlencode 'returnTo=https://other.example/' $BASE/pilot/access              # returnTo off the site
    show -H "Host: $SITE" -H "Origin: https://$SITE" -H 'Content-Type: application/json' \
      -d '{"passphrase":"x","returnTo":"/"}' $BASE/pilot/access                          # JSON body
-   show -H "Host: $SITE" $BASE/pilot/access                                             # GET
    ```
 
    ```
    {"mode":"fixture","error":"invalid_request"}  -> 403
    {"mode":"fixture","error":"invalid_request"}  -> 400
    {"mode":"fixture","error":"invalid_request"}  -> 415
-   {"mode":"fixture","error":"invalid_request"}  -> 405
+   ```
+
+   A `GET` of the entry address, as when a guest reopens or reloads it, is not refused. It leads back to `/`, which shows the form again. Any method other than `POST`, `GET` or `HEAD` gets 405 with `Allow: GET, HEAD, POST`.
+
+   ```sh
+   curl -s -o /dev/null -D - -H "Host: $SITE" $BASE/pilot/access | grep -iE '^(HTTP|location|cache-control)'
+   ```
+
+   ```
+   HTTP/1.1 303 See Other
+   Location: /
+   Cache-Control: no-store
    ```
 
 6. The right passphrase, sent as a form from the site's own origin, returns 303 with a grant cookie. This is the first of the two grants.
@@ -944,6 +954,21 @@ In a pilot, a guest enters a passphrase in a form instead of following an access
    ```
 
    Grants are counted for the life of the process. Wrong passphrases and malformed entries do not use one.
+
+   A browser that already holds a valid grant is still let in. Send the second grant from step 7 with the right passphrase: the answer is 303 to `returnTo`, with no new cookie, and the count does not change.
+
+   ```sh
+   curl -s -o /dev/null -D - -H "Host: $SITE" -H "Origin: https://$SITE" -H "$FORM" -H "Cookie: $GRANT" \
+     --data-urlencode "passphrase=$ACCESS_TOKEN" --data-urlencode 'returnTo=/' $BASE/pilot/access \
+     | grep -iE '^(HTTP|set-cookie|location)'
+   ```
+
+   ```
+   HTTP/1.1 303 See Other
+   Location: /
+   ```
+
+   An expired, unknown or malformed `access` cookie does not count as a grant: with one, the right passphrase gets a new grant if any are left, or 503.
 
 9. With the grant, the card page opens and tells the script it is a pilot.
 
@@ -1132,7 +1157,7 @@ The research form on the worksheet page (`/cards/<id>/compare`) has its own stat
 | Code in the response | HTTP status | Status line on the page | Button |
 |---|---|---|---|
 | `access` | 403 | "Store checks require SimplyCodes access." | Usable again at once |
-| `rate_limited` | 429 | "SimplyCodes is limiting store checks." With a delay from the provider: "… Try again in N seconds." | With a delay, disabled for N seconds, then "You can check store savings again." |
+| `rate_limited` | 429 | "SimplyCodes is limiting store checks." With a delay: "… Try again in N seconds." After the provider rate-limits a lookup, the server holds lookups until the provider's delay has passed, or for 30 seconds without one, and answers each check itself with the remaining seconds. | With a delay, disabled for N seconds, then "You can check store savings again." |
 | `too_many_requests` | 429 | "Too many requests from this page. Try again shortly." | Disabled for `retryAfterSeconds` |
 | `pilot_budget_exhausted` | 429 | "This pilot has used its store checks for now. You can still visit the retailer." | Usable again at once |
 | `unavailable` | 502 or 504 | "The store check is unavailable. You can still visit the retailer." | Usable again at once |
@@ -1165,6 +1190,8 @@ A second check of the same store within the reuse lifetime makes no provider cal
 | `cache_reuse` in `/api/metrics` | Unchanged | One higher for the card that asked |
 | `pilotBudget.dispatched` (live pilot only) | Higher | Unchanged |
 
+A check that arrives while another check of the same store is still waiting for the provider shares that call. It gets the same fresh answer, with no `reused` field and the Fresh wording, but `cache_reuse` rises by one and `pilotBudget.dispatched` does not.
+
 To validate reuse in live mode, choose **Check store savings** a second time within the lifetime and confirm the "Reused" column. That costs no provider request.
 
 To force a fresh answer, restart the server (answers are held in memory) or start it with `LOOKUP_CACHE_SECONDS=0`.
@@ -1176,6 +1203,8 @@ How many provider requests a check sends, from `src/deals/live.ts` and the reque
 | First check after start | 5: `initialize`, `notifications/initialized`, the standing event stream, `tools/list`, then the lookup |
 | A later fresh check while the session is open | 1 |
 | A reused check | 0 |
+| A check during the hold after a provider rate limit | 0 |
+| A check that times out | Only the requests already sent, with no cancellation request. If the session was still being opened and the provider had issued a session id, one more: the `DELETE` that ends that session. |
 | Stopping the server | 1, to end the session |
 
 So one cold lookup is several requests, not one. Count them all against the allowance.
@@ -1387,9 +1416,11 @@ If live mode is used, by the operator with their own key:
 | The server exits at start with `PUBLIC_HOST and ACCESS_TOKEN must be set together, or both left unset`. | Only one of the two is set. | Set both or neither. | Run |
 | The server exits at start with `ACCESS_TOKEN must be at least 24 characters` or `PUBLIC_HOST must be a host name alone, with no scheme, port or path`. | The value has the wrong shape. | Use a longer token; give the host as `cards.example.com`, not a URL. | Run |
 | The server exits at start with `PILOT_OPERATOR_TOKEN must be distinct from ACCESS_TOKEN and at least 24 characters`, `PILOT_REQUEST_LIMIT must be a whole number of at least 0` or `Live pilot requires a separate AXIOMS_API_KEY`. | A pilot setting is missing or repeats another secret. A live pilot needs an explicit `PILOT_REQUEST_LIMIT`. | Set the named variable. See [configuration](configuration.md). | Run |
+| The server exits at start with `<NAME> is set but PILOT_MODE is not. Set PILOT_MODE=1 for a pilot run, or PILOT_MODE=0 to run without it`. | `PILOT_MODE` is unset while `PILOT_REQUEST_LIMIT`, `PILOT_FEEDBACK_LIMIT`, `PILOT_GRANT_LIMIT` or `PILOT_OPERATOR_TOKEN` is set. | Set `PILOT_MODE=1` for a pilot, or `PILOT_MODE=0` to run without the pilot profile. | Code |
 | The server exits at start with `listen EADDRINUSE`. | Another process holds the port. | Stop it, or set `PORT`. | Run |
 | A live check answers 403 `access` and the page says "Store checks require SimplyCodes access." | The server process has no key. `npm start` prints `.env not found. Continuing without it.` when there is no `.env`, and `node src/server.ts` never reads `.env`. Other causes in the code: the provider rejected the key, or the account lacks the two tools the card uses. | Put the key in `.env` and start with `npm start`. Then check the account with the provider. | No key: run. Rejected key and missing tools: code |
 | A live check answers 502 or 504 `unavailable` on a network that needs an outbound proxy. | Node's `fetch` ignores `HTTPS_PROXY` unless `NODE_USE_ENV_PROXY=1` is set, and the application adds no proxy handling of its own. | Start the server with `NODE_USE_ENV_PROXY=1`. | Node's behavior: run, against `example.com`. The live symptom: code |
+| A live check keeps answering 429 `rate_limited` with a falling `retryAfterSeconds`, and the provider sees no request. | The provider rate-limited an earlier lookup, and the server holds lookups until its delay has passed, or for 30 seconds when it gave none. | Wait for the stated seconds. A restart also clears the hold. | Code |
 | The status says "Previous answer reused." when a fresh answer was expected. | The store's answer is reused for `LOOKUP_CACHE_SECONDS`, 900 by default, and both shipped cards share a store. | Restart the server, or start it with `LOOKUP_CACHE_SECONDS=0`. | Run, in fixture mode |
 | `scripts/validate-fixture.sh` fails only "repeat check" and "metrics". | The server was started with `LOOKUP_CACHE_SECONDS=0`. | Run the script with `EXPECT_REUSE=0`. | Run |
 | `scripts/validate-fixture.sh` prints `REFUSED`. | The address is not a local fixture server: it is in live mode, behind the hosted or pilot gate, or something else. | Start a fixture server and point the script at it. Use sections 5 and 6 for the other profiles. | Run |

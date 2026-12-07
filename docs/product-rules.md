@@ -15,9 +15,9 @@ The original wording of these rules is in the [reader, server and provider contr
 | The store-savings panel shows no coupon code, product price or savings total. | Store deals are reveal-only. Product listing prices and shopper-entered checkout totals appear in separate sections of the buying-options page. | The `Offer` type in `src/contract.ts` has no code field; the server keeps the code reference to itself. | Inspect a store-savings response for offer evidence and approved destinations. The research request body is checked in `test/compare.test.ts`: "research starts only on submit, sends the expected fields, and renders safe attributed listings" asserts it is exactly `cardId`, `prompt` and an optional `zip`, so no worksheet total leaves the browser. |
 | Offers keep the provider's order and their original destination. | Reordering or rewriting links would misrepresent the provider's answer and its attribution. | `src/deals/result.ts` validates each destination against the reviewed hosts and keeps the accepted string unchanged. | `test/deals.test.ts` and `test/milestone.test.ts` (A3). |
 | Test status and dates are shown as the provider gave them. | "Last test worked" with a date is evidence; an invented date is not. | A missing date renders as "Test date unavailable"; the check time never stands in for a row's date. | `test/reader.test.ts`. |
-| A reused answer says so, with its original check time. | The reader, and a judge, must be able to tell a fresh answer from a cached one. | `reused` on the response; "Previous answer reused." in the status line. | Check twice within the reuse lifetime. |
+| A reused answer says so, with its original check time. | The reader, and a judge, must be able to tell a fresh answer from a cached one. | `reused` on a response served from the stored entries; "Previous answer reused." in the status line. A check that joined another check's in-flight provider call gets that fresh answer and is not marked. | Check twice within the reuse lifetime. |
 | Example data is always labelled. | An illustration must never pass for a provider answer. | Fixture mode sets the **Example data** label and the wording "SimplyCodes demonstration with example data". | Any fixture page. |
-| Illustrative examples stay offline. | Example offers on a public address can be mistaken for real ones. | Fixture runs are for local use, rehearsal and clearly labelled previews. The Docker preview is published on the host's loopback address only; the Vercel container preview answers only on its own deployment host and serves no metrics. | Review any deployment plan against this rule before publishing. |
+| Illustrative examples stay offline. | Example offers on a public address can be mistaken for real ones. | Fixture runs are for local use, rehearsal and clearly labelled previews. The Docker preview is published on the host's loopback address only; the Vercel container preview answers only on its own deployment host and serves no metrics, and stays private only while Vercel's Deployment Protection is on. | Review any deployment plan against this rule before publishing. |
 
 ## What local research may show
 
@@ -44,7 +44,7 @@ The original wording of these rules is in the [reader, server and provider contr
 ## What the provider is promised
 
 - Calls are attributed to the developer's own key. Keys are personal and are never shared. See [provider access](provider-access.md).
-- One merchant lookup per shopper action, with no automatic retry of a quota-limited call.
+- One merchant lookup per shopper action, with no automatic retry of a quota-limited call. After the provider rate-limits a lookup, the server sends no lookup until the provider's delay has passed, or for 30 seconds when it gave none (`lookupMerchant` in `src/deals/live.ts`).
 - A provider-suggested endpoint is never followed automatically.
 - SimplyCodes attribution is displayed with every answer, and "SimplyCodes may earn a commission" beside outbound offer links in live mode.
 

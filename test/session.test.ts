@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { DealsError } from '../src/contract.ts';
 import type { Card } from '../src/contract.ts';
+import { PilotBudget } from '../src/deals/budget.ts';
 import { createLiveDeals } from '../src/deals/live.ts';
 import { checkoutEnvelope, expectedCheckout } from './fixtures/checkout.ts';
 
@@ -81,7 +82,10 @@ async function settle<T>(promise: Promise<T>) {
   }));
 }
 
-test('a call that joins an in-flight session open is not failed by the opener\'s deadline', async () => {
+test('a call that joins an in-flight session open is not failed by the opener\'s deadline', async t => {
+  // The two deadlines are driven by a mocked clock, so a slow machine cannot let the opener's
+  // deadline pass before the second call has joined the open.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const initializeArrived = deferred();
   const releaseInitialize = deferred();
   let initializeAborted = false;
@@ -96,10 +100,12 @@ test('a call that joins an in-flight session open is not failed by the opener\'s
 
   const first = settle(deals.lookup(card));
   await initializeArrived.promise;
-  await delay(150);
+  t.mock.timers.tick(150);
   const second = settle(deals.lookup(card));
+  await nextTurn();
 
   // The opener's own deadline expires while the shared open is still in flight.
+  t.mock.timers.tick(150);
   assert.deepEqual(await first, { error: '504 unavailable' });
   assert.equal(initializeAborted, false, 'the shared open must outlive the deadline of the call that started it');
 
@@ -110,7 +116,8 @@ test('a call that joins an in-flight session open is not failed by the opener\'s
   await deals.close?.();
 });
 
-test('each waiting call times out on its own deadline and the open is abandoned after the last one', async () => {
+test('each waiting call times out on its own deadline and the open is abandoned after the last one', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const initializeArrived = deferred();
   let initializeAborted = false;
   const stub = providerStub({
@@ -124,14 +131,17 @@ test('each waiting call times out on its own deadline and the open is abandoned 
 
   const first = settle(deals.lookup(card));
   await initializeArrived.promise;
-  await delay(100);
-  const startedSecond = performance.now();
+  t.mock.timers.tick(100);
   const second = settle(deals.lookup(card));
 
+  t.mock.timers.tick(100);
   assert.deepEqual(await first, { error: '504 unavailable' });
   assert.equal(initializeAborted, false);
+  t.mock.timers.tick(99);
+  await nextTurn();
+  assert.equal(initializeAborted, false, 'the shared open must survive until the second call reaches its deadline');
+  t.mock.timers.tick(1);
   assert.deepEqual(await second, { error: '504 unavailable' });
-  assert.ok(performance.now() - startedSecond >= 190, 'the second call must run to its own deadline');
   assert.equal(initializeAborted, true, 'the open must be aborted once no call waits on it');
   assert.deepEqual(stub.methods, ['initialize']);
   await deals.close?.();
@@ -247,11 +257,15 @@ test('an abandoned discovery can still terminate its negotiated remote session',
       return new Response(null, { status: 204 });
     },
   });
-  const deals = createLiveDeals('example-only', { fetch: stub.fetch, timeoutMs: 100 });
+  const budget = new PilotBudget(20, 2);
+  const deals = createLiveDeals('example-only', { fetch: stub.fetch, budget, timeoutMs: 100 });
   t.after(() => deals.close?.());
 
   assert.deepEqual(await settle(deals.lookup(card)), { error: '504 unavailable' });
   const signal = await deleteArrived.promise;
   assert.equal(signal.aborted, false);
   assert.deepEqual(stub.methods, ['initialize', 'notifications/initialized', 'tools/list', 'DELETE']);
+  // The cleanup is the one request a timed-out call can still cause, and a pilot is charged for
+  // it: the three setup requests, the standing stream and the DELETE.
+  assert.equal(budget.snapshot().dispatched, 5);
 });

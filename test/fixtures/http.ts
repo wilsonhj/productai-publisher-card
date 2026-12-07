@@ -36,21 +36,25 @@ export async function startApp(t: TestContext, options: Parameters<typeof create
     return request(path, { method: 'POST', headers, body: JSON.stringify(body) });
   }
 
-  // Sends a request with any Host header, which fetch does not allow.
-  function raw(path: string, { method = 'GET', headers = {}, body }: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
-    return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
-      const req = httpRequest({ host: '127.0.0.1', port: address.port, path, method, headers, agent: false }, (res) => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }));
-      });
-      req.on('error', reject);
-      req.end(body);
-    });
-  }
+  const raw = (path: string, init?: RawInit) => rawRequest(address.port, path, init);
 
   return { origin, port: address.port, request, visit, post, raw };
+}
+
+type RawInit = { method?: string; headers?: Record<string, string>; body?: string };
+
+// Sends a request to a local port with any Host header, which fetch does not allow.
+export function rawRequest(port: number, path: string, { method = 'GET', headers = {}, body }: RawInit = {}) {
+  return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path, method, headers, agent: false }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
 }
 
 export const scarlett = 'scarlett-2i2';

@@ -18,7 +18,7 @@ The routes are implemented in [`../src/app.ts`](../src/app.ts). The response typ
 | [`/api/outcomes`](#post-apioutcomes) | `POST` | Report a checkout outcome | Open | Grant | Grant | Open |
 | [`/api/events`](#post-apievents) | `POST` | Count a link click | Open | Grant | Grant | Open |
 | [`/api/metrics`](#get-apimetrics) | `GET`, `HEAD` | Read the counts | Open | Grant | Operator bearer | `404` |
-| [`/pilot/access`](#post-pilotaccess) | `POST` | Exchange the passphrase for a grant | Not served | Not served | Open | Not served |
+| [`/pilot/access`](#post-pilotaccess) | `POST`; `GET` and `HEAD` redirect to `/` | Exchange the passphrase for a grant | Not served | Not served | Open | Not served |
 | [`?access=<token>`](#the-access-exchange) | `GET`, `HEAD` | Exchange the access link for a grant | Ignored | Served | Ignored | Ignored |
 
 "Open" means no credential is needed. "Grant" means the request must carry a valid `access` cookie. The container preview (`FIXTURE_LISTEN_ALL=1`) behaves like the local column.
@@ -305,7 +305,7 @@ The `reader` cookie is optional here. If the request has none, the response sets
 | `405` | `invalid_request`, `Allow: POST` | The method is not `POST`. |
 | `413` | `invalid_request` | The body is larger than 4096 bytes. |
 | `415` | `invalid_request` | The `Content-Type` is not `application/json`. |
-| `429` | `rate_limited`, with `retryAfterSeconds` when the provider gave a delay | Live mode: the provider is limiting requests. |
+| `429` | `rate_limited`, with `retryAfterSeconds` when the provider gave a delay, and always while the server holds lookups | Live mode: the provider is limiting requests, or the server is holding lookups after the provider rate-limited one. |
 | `429` | `too_many_requests`, with `retryAfterSeconds` | Pilot: this grant sent more than 30 POSTs in 60 seconds. |
 | `429` | `pilot_budget_exhausted` | Live pilot: the provider request budget is spent. |
 | `502` | `unavailable` | Live mode: the provider failed, the session was lost, or the provider's answer did not pass validation. |
@@ -313,9 +313,11 @@ The `reader` cookie is optional here. If the request has none, the response sets
 
 The server does not retry a failed check.
 
+After the provider rate-limits a lookup, as an HTTP `429` or as a `rate_limited` refusal inside the tool result, the server holds lookups. Until the provider's delay has passed, or for 30 seconds when the provider gave none, every check that needs the provider is answered `429 rate_limited` by the server itself, with `retryAfterSeconds` set to the remaining whole seconds. Neither the checkout call nor the store check is sent, and nothing is taken from the pilot allowance. A stored answer is still served. The hold keeps the longest delay the provider asked for and ends by time alone: a lookup that was already in flight and then succeeds, or a later rate limit with a shorter delay, does not end it early. It is held in memory, per process. Other failures, such as `unavailable` or a timeout, start no hold.
+
 **Headers and cookies.** JSON headers as above. `Retry-After` on a `429` with a delay. Sets the `reader` cookie when the request has none.
 
-**Side effects.** Counts one `check` for the card once the body and card are accepted, before the lookup. Counts one `cache_reuse` when the answer was reused. Logs one line with the operation `lookup`.
+**Side effects.** Counts one `check` for the card once the body and card are accepted, before the lookup. Counts one `cache_reuse` when the answer came from a stored answer or from another check's provider call that this check joined. Logs one line with the operation `lookup`.
 
 **Example.**
 
@@ -410,7 +412,7 @@ curl -s -H 'Content-Type: application/json' -d '{"cardId":"scarlett-2i2"}' \
 | `offers` | `Offer[]` | Code offers, in the provider's order. In live mode it is non-empty only when `state` is `offers`. |
 | `deals` | `Deal[]` | Store offers that need no code, such as a sale page. At most five. In live mode they appear only when `state` is `offers`, `empty` or `untested`. |
 | `checkedAt` | string | When the provider gave this answer, as an ISO 8601 UTC timestamp. For a reused answer this is earlier than the request. |
-| `reused` | `true`, optional | Present only when the answer was reused. Absent on a fresh answer. |
+| `reused` | `true`, optional | Present only when the answer was served from a stored answer. Absent on a fresh answer, including an answer from another check's provider call that this check joined while it was in flight. |
 | `store` | `StoreCheck` or `null` | SimplyCodes' store verification record from `get_merchant_verification`: `{ verdict: "VERIFIED_OK" \| "CONFIDENT_NO" \| "UNTESTED", workingCount: integer or null, lastTestedAt: ISO timestamp or null, stale: boolean }`. Live answers always carry the key. It is `null` when the tool is not listed or its answer is refused, throttled, over the pilot budget, timed out, malformed, `WITHHELD` or about another merchant; that never changes the status or the rest of the answer. Fixture answers carry an illustrative example. A reused answer carries the original record. The reader shows it as one line after the scope sentence. |
 
 **`Offer`**
@@ -489,9 +491,9 @@ No other field is accepted.
 | `409` | `{"status":"conflict"}` | A submission for this token is still in progress, or a different outcome was already submitted for it. |
 | `413` | `invalid_request` | The body is larger than 4096 bytes. |
 | `415` | `invalid_request` | The `Content-Type` is not `application/json`. |
-| `429` | `{"status":"not_sent"}` | Live pilot: the budget stopped the report before it was sent. No `Retry-After`. Replays return the same receipt. |
+| `429` | `{"status":"not_sent"}` | Live pilot: the budget stopped the report before it was sent. No `Retry-After`. Replays return the same receipt. When the feedback ceiling is held only by another report that has not yet been sent, this report first waits, within its own 10-second deadline, for that one to be sent or released. It gets `not_sent` if that one is sent, and goes ahead if it is released. |
 | `429` | `too_many_requests`, with `retryAfterSeconds` | Pilot: the per-grant write limit. |
-| `502` | `{"status":"unknown"}` | The provider did not confirm receipt: a timeout, a failure or an invalid receipt. The outcome may or may not have been recorded. The server never sends it again. Replays return the same receipt. |
+| `502` | `{"status":"unknown"}` | The provider did not confirm receipt: a timeout, a failure or an invalid receipt. A live pilot report whose deadline passes while it waits for a feedback place also ends here, unsent. The outcome may or may not have been recorded. The server never sends it again. Replays return the same receipt. |
 
 A timeout on a report answers `502`, not `504`.
 
@@ -748,7 +750,7 @@ The cookie is marked `Secure`, so a curl cookie jar will not send it over plain 
 
 **Purpose.** In a pilot, exchanges the passphrase for a grant cookie. The server shows the form itself: any page request without a valid grant answers `401` with it.
 
-**Profiles.** Pilot only. In other profiles the path is not a route: a `POST` answers `405` with `Allow: GET, HEAD`, and a `GET` answers `404`, or `401` in the hosted profile without a grant.
+**Profiles.** Pilot only. In a pilot, a `GET` or `HEAD` to `/pilot/access`, for example a reopened or reloaded entry address, answers `303` with `Location: /` and `Cache-Control: no-store`, after the `Host` check. The page at `/` then shows the form, or the card for a browser that holds a grant. In other profiles the path is not a route: a `POST` answers `405` with `Allow: GET, HEAD`, and a `GET` answers `404`, or `401` in the hosted profile without a grant.
 
 **The form.** The `401` page has the heading "Access required" and a form that posts to `/pilot/access`. It has no script and its own inline styles. It is sent with `Referrer-Policy: same-origin` and `Cache-Control: no-store`, and sets no cookie.
 
@@ -761,7 +763,7 @@ The cookie is marked `Secure`, so a curl cookie jar will not send it over plain 
 
 | Requirement | Detail | Failure |
 |---|---|---|
-| Method | `POST` | `405`, `Allow: POST` |
+| Method | `POST`. A `GET` or `HEAD` is redirected to `/`, as described above. | `405`, `Allow: GET, HEAD, POST`, for any other method |
 | `Origin` header | `https://<PUBLIC_HOST>` exactly | `403` |
 | `Content-Type` header | `application/x-www-form-urlencoded` | `415` |
 | Body size | At most 4096 bytes | `413` |
@@ -773,18 +775,21 @@ No grant is needed, and the request does not count against the write limit.
 
 | Status | Body | When |
 |---|---|---|
-| `303` | Empty | The passphrase matches and the pilot has grants left. `Location` is `returnTo`. |
+| `303` | Empty | The passphrase matches, and either the browser already holds a valid grant or the pilot has grants left. `Location` is `returnTo`. |
+| `303` | Empty | A `GET` or `HEAD`. `Location` is `/`. |
 | `400` | JSON `invalid_request` | A field is missing, an extra field is present, or `returnTo` is not an allowed path. |
 | `401` | The HTML form again, with "That passphrase did not match. Try again." | The passphrase is wrong. The typed value is not repeated in the page. |
 | `403` | JSON `invalid_request` | Wrong `Host`, or a missing or wrong `Origin`. |
-| `405` | JSON `invalid_request`, `Allow: POST` | The method is not `POST`. |
+| `405` | JSON `invalid_request`, `Allow: GET, HEAD, POST` | The method is not `POST`, `GET` or `HEAD`. |
 | `413` | JSON `invalid_request` | The body is larger than 4096 bytes. |
 | `415` | JSON `invalid_request` | The `Content-Type` is not `application/x-www-form-urlencoded`. |
-| `503` | HTML page "Pilot session is full" | The passphrase is right, but the server has already issued `PILOT_GRANT_LIMIT` grants (default 25) since it started. |
+| `503` | HTML page "Pilot session is full" | The passphrase is right and the browser holds no valid grant, but the server has already issued `PILOT_GRANT_LIMIT` grants (default 25) since it started. |
 
-A wrong passphrase is checked first, so it answers `401` even when the pilot is full. A rejected request does not use a grant.
+A wrong passphrase is checked first, so it answers `401` even when the pilot is full, whatever cookie the browser sends. A rejected request does not use a grant.
 
-**Headers and cookies on `303`.** `Location: <returnTo>`, `Cache-Control: no-store` and `Set-Cookie: access=<grant>; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Lax`. The grant lasts 12 hours.
+**Repeated submission.** A correct passphrase from a browser that already holds a valid grant is answered with the same `303` to `returnTo`. The existing grant stays as it is, no new cookie is set, and the submission does not count against `PILOT_GRANT_LIMIT`, so an admitted guest who submits again after the pilot is full is redirected, not shown the `503` page. A browser whose grant has expired, or whose `access` cookie is unknown or malformed, gets a new grant that counts.
+
+**Headers and cookies on `303`.** `Location: <returnTo>` and `Cache-Control: no-store`. A new grant also sets `Set-Cookie: access=<grant>; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Lax`. The grant lasts 12 hours.
 
 The exchange is not logged.
 
@@ -836,7 +841,7 @@ These are the values of `error` in the [error body](#error-body).
 | | `415` | Wrong `Content-Type` | Never | Same |
 | `access` | `401` | The gate refused the request: no valid grant on an API route, or a missing or wrong operator bearer on pilot metrics | Never | "Your access to this page has ended. Open your access link again." In a pilot: "... Reload this page and enter the passphrase again." |
 | | `403` | The provider refused access, or the server has no usable provider key (store check only) | Never | "Store checks require SimplyCodes access." |
-| `rate_limited` | `429` | The provider is limiting requests (store check only) | Present when the provider gave a delay, as whole seconds of zero or more. Absent otherwise. | "SimplyCodes is limiting store checks." With a delay: "Try again in N seconds." |
+| `rate_limited` | `429` | The provider is limiting requests, or the server is holding lookups after the provider rate-limited one (store check only) | Present when the provider gave a delay, as whole seconds of zero or more. Always present while the server holds lookups, as the remaining whole seconds. Absent otherwise. | "SimplyCodes is limiting store checks." With a delay: "Try again in N seconds." |
 | `too_many_requests` | `429` | Pilot: the grant sent more than 30 POSTs in 60 seconds | Always present. From 1 to 60: the seconds until the oldest counted request leaves the window. | "Too many requests from this page. Try again shortly." |
 | `pilot_budget_exhausted` | `429` | Live pilot: the provider request budget is spent (store check only) | Never | "This pilot has used its store checks for now. You can still visit the retailer." |
 | `unavailable` | `502` | The provider failed or its answer did not pass validation. Also any unexpected server error. | Never | "The store check is unavailable. You can still visit the retailer." |

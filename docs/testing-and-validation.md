@@ -1136,6 +1136,22 @@ A code-free store offer row says "Not tested" and never takes feedback.
 
 Freshness: when the provider marks evidence stale, "Offer evidence may be out of date." appears above the offers and "May be out of date" beside Last verified. When it reports no freshness, "Freshness not reported" appears beside Last verified.
 
+### Buying-options research
+
+The research form on the worksheet page (`/cards/<id>/compare`) has its own states. The wording comes from `src/reader/compare.js`, and `test/reader.test.ts` checks each state offline with a fake form. Every failure state ends with the button usable again and the results area not busy. When a repeat search with the same prompt and ZIP fails, the previous results stay visible and the status identifies them as coming from the previous search. A changed prompt or ZIP clears the earlier results.
+
+| State | When | Status line | What else to expect |
+|---|---|---|---|
+| Invalid input | The prompt is empty, all spaces or over 600 characters, or the optional ZIP is filled in with anything other than five digits. | "Enter a research request and, if helpful, a five-digit US ZIP." | Earlier results are cleared and no request is sent. Fields that fail native validation also show the browser’s validation message. |
+| Loading | After submit, before the response. | "Looking up listings and retailer information…" | The button is disabled and the results area has `aria-busy="true"`. A second submit sends no second request. |
+| Results, example data | Status 200 with `mode: "fixture"`. | "Example research results ready." | Published retailer text is headed "Example policy text". Other evidence is headed "Needs confirmation". Each listing says "Example listing" and carries no date. |
+| Results, live | Status 200 with `mode: "live"`. | "Research results ready." | Published retailer text is headed "Published by retailer". Other evidence is headed "Needs confirmation". Each listing says "Searched" with the date the server ran the search. Each AI pick shows its seller, listed price and available source link, including when sellers use the same title. A second run replaces the first results. |
+| Busy | Status 429 with any error other than `allowance_used`, or a 429 whose body is not JSON. | "Another research request is running or the page is sending too many. Try again in a moment. You can still compare your checkout quotes below." | No new results. The worksheet still works. |
+| Allowance used | Status 429 with `{"error":"allowance_used"}`. | "This server has used its research runs until it restarts. You can still compare your checkout quotes below." | No new results. The worksheet still works. |
+| Unavailable | Any other non-2xx status, for example 502 or 404. | "Research is unavailable. You can still compare your checkout quotes below." | No new results. The worksheet still works. |
+| Unreadable response | Status 200 with a body that is not JSON, the wrong `mode`, no `options` or `evidence` array, or an entry in either that is not an object. | "The research response could not be read. You can still compare your checkout quotes below." | No new results. The worksheet still works. |
+| Not reached | The request throws, for example offline or a timeout. | "Research could not be reached. You can still compare your checkout quotes below." | No new results. The worksheet still works. |
+
 ### 6.4 Check errors
 
 | Code in the response | HTTP status | Status line on the page | Button |

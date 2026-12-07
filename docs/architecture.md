@@ -52,6 +52,12 @@ The only runtime dependency in `package.json` is `@modelcontextprotocol/sdk`.
 
 ## Request lifecycle
 
+### Local buying-options research
+
+The comparison page adds a separate explicit `POST /api/comparison` when enabled on a loopback listener. The route uses the same host, origin, method and JSON checks as the existing card actions. It resolves the product from the server catalog. The server-side research adapter uses fixed Serper endpoints and returns bounded listing and retailer-evidence fields. The optional local Claude advisor selects from those listing IDs and validated reasons. It can fail independently of the research response.
+
+The fixture mode calls neither Serper nor Claude. A live action runs up to two Shopping queries and one published-policy search across up to three eligible retailers. Live research is disabled in the hosted and preview profiles, limited to one concurrent action and 20 actions per server start. Neither the input nor provider payload is logged. The manual worksheet continues to compute shopper-entered checkout totals in the browser. [Comparison validation guide](comparison-validation.md)
+
 ### The pipeline
 
 Every request passes the same checks in the same order. The order below is the order in `createApp` in [`../src/app.ts`](../src/app.ts).
@@ -60,7 +66,7 @@ Every request passes the same checks in the same order. The order below is the o
 |---|---|---|---|
 | 1 | **Host.** The `Host` header must be the allowed host for the profile. | All requests | `403` JSON `invalid_request`. This response is sent before step 2, so it carries no security headers. |
 | 2 | **Response headers.** Sets `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. Adds `Strict-Transport-Security: max-age=31536000` in the hosted and pilot profiles. | All requests that pass step 1 | Does not stop a request. |
-| 3 | **Method.** In a pilot, a `GET` or `HEAD` to `/pilot/access` is answered first: `303` to `/` with `Cache-Control: no-store`. The three API POST routes, and `/pilot/access` in a pilot, otherwise accept only `POST`. Every other path accepts only `GET` and `HEAD`. | All | `405` with an `Allow` header. JSON `invalid_request` for a POST route, the text `Method not allowed` otherwise. |
+| 3 | **Method.** In a pilot, a `GET` or `HEAD` to `/pilot/access` is answered first: `303` to `/` with `Cache-Control: no-store`. The API POST routes, and `/pilot/access` in a pilot, otherwise accept only `POST`. Every other path accepts only `GET` and `HEAD`. | All | `405` with an `Allow` header. JSON `invalid_request` for a POST route, the text `Method not allowed` otherwise. |
 | 4 | **Health.** `/health` answers here. | `/health` | `200 {"status":"ok"}`. Never gated. |
 | 5 | **Pilot entry.** `POST /pilot/access` is handled here. A correct passphrase from a browser that already holds a valid grant keeps that grant and uses no place under `PILOT_GRANT_LIMIT`. | Pilot only | See [API: `POST /pilot/access`](api.md#post-pilotaccess). |
 | 6 | **Pilot metrics.** `/api/metrics` needs the operator bearer. | Pilot only | `401` JSON `access`, or `200` with the counts. |
@@ -68,13 +74,14 @@ Every request passes the same checks in the same order. The order below is the o
 | 8 | **Metrics.** `/api/metrics` answers here. | Local, hosted, fixture preview | `200` with the counts. `404` with an empty body in the Vercel preview. |
 | 9 | **Page or asset.** A card, index or worksheet page sets the reader cookie if the request has none, then returns HTML. `/style.css`, `/client.js` and `/compare.js` return the requested asset. | `GET`, `HEAD` | `200`, or `404` with the text `Not found`. |
 | 10 | **Origin.** The `Origin` header must equal the expected origin exactly. A missing header fails. | `POST` | `403` JSON `invalid_request`. |
-| 11 | **Write limit.** At most 30 accepted POSTs per grant in any 60 seconds, across all three POST routes. | Pilot only | `429` JSON `too_many_requests` with `Retry-After`. |
+| 11 | **Write limit.** At most 30 accepted POSTs per grant in any 60 seconds, across store checks, outcomes and events. | Pilot only | `429` JSON `too_many_requests` with `Retry-After`. |
 | 12 | **Body.** `Content-Type` must be `application/json`. The body must be at most 4096 bytes and parse as a JSON object. | `POST` | `415`, `413` or `400` JSON `invalid_request`. |
-| 13 | **Handler.** `checkOffers`, `recordOutcome` or `countClick`. Each first checks that the object has exactly the expected keys and types. | `POST` | `400` or `404` JSON `invalid_request`, or the handler's own response. |
+| 13 | **Handler.** `checkOffers`, `researchOptions`, `recordOutcome` or `countClick`. Each first checks that the object has exactly the expected keys and types. | `POST` | `400` or `404` JSON `invalid_request`, or the handler's own response. |
 | 14 | **Error mapping.** Anything thrown is mapped to a fixed code. | All | `InputError` becomes `invalid_request` with its status. `DealsError` becomes its own code and status, with `Retry-After` when it carries a delay. Anything else becomes `502 unavailable`. |
 
 Notes on the order:
 
+- When research is disabled, a comparison POST that passes step 10 returns `404` before the pilot write limit or body checks.
 - The host check runs first, so a request with the wrong `Host` learns nothing else, not even `/health`.
 - The method check runs before the gate. A `GET` to a POST route answers `405` even without a grant.
 - In a pilot, step 6 runs before the gate. The operator reads metrics with the bearer alone and needs no cookie.

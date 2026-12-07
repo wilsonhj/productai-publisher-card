@@ -20,7 +20,7 @@ This file is for anyone changing the code, including coding agents. The [README]
 ## Rules the code must keep
 
 - Make one merchant lookup on explicit shopper intent. Loading a page makes zero provider calls.
-- Use a server-side credential. The browser sends only a card ID, or a feedback token and an outcome.
+- Use a server-side credential. The browser sends only a card ID, or a feedback token and an outcome, or, for research, a card ID with the shopper's research prompt and an optional US ZIP.
 - Validate provider responses, including tool-level errors, before showing anything.
 - Preserve the provider's order and the original permitted destination.
 - Display SimplyCodes attribution, the store-level scope sentence and provider timestamps when available.
@@ -31,7 +31,7 @@ This file is for anyone changing the code, including coding agents. The [README]
 
 - A new setting: `src/server.ts` or `src/pilot.ts`, a startup test, and a row in [configuration](docs/configuration.md).
 - A new route or response field: `src/app.ts` or `src/contract.ts`, a test, and [the API reference](docs/api.md).
-- A new reader state or wording: `src/reader/client.js`, a test in `test/reader.test.ts`, and the state table in the [validation guide](docs/testing-and-validation.md).
+- A new reader state or wording: `src/reader/client.js` (or `src/reader/compare.js` for worksheet and research states), a test in `test/reader.test.ts`, and the state table in the [validation guide](docs/testing-and-validation.md).
 - A new card: `src/cards.ts`. IDs must be unique, and the merchant must be an exact store domain.
 
 Treat the [design record](docs/design-record/README.md) as dated history. Consult the [provider manual](https://developers.axioms.ai/) and test with an approved account before relying on a provider schema or entitlement.

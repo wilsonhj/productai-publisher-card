@@ -5,6 +5,7 @@
   --ink: #182239;
   --muted: #4e5c70;
   --line: #c8d1df;
+  --control-line: #6b7a92;
   --blue: #27365e;
   --signal: #e1edaa;
   --mark: #425a91;
@@ -695,3 +696,58 @@ h1 {
 .quote input, .quote select { display: block; width: 100%; min-height: 2.75rem; margin-top: .2rem; padding: .45rem; border: 1px solid var(--line); border-radius: .35rem; font: inherit; color: var(--ink); background: var(--canvas); }
 .coverage { display: block; margin-block: 1rem; }
 .quote-result { white-space: pre-line; font-weight: 600; }
+
+.buying-research {
+  margin-block: 1rem 1.5rem;
+  padding: clamp(1rem, 3vw, 1.4rem);
+  border: 1px solid var(--line);
+  border-radius: .7rem;
+  background: var(--paper);
+}
+.buying-research > p { max-width: 68ch; color: var(--muted); }
+.buying-research form label { display: block; color: var(--muted); font-weight: 650; }
+.buying-research :is(textarea, input) {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  margin-block-start: .25rem;
+  padding: .5rem;
+  border: 1px solid var(--control-line);
+  border-radius: .35rem;
+  background: var(--canvas);
+  color: var(--ink);
+  font: inherit;
+}
+.buying-research textarea { resize: vertical; }
+.research-privacy { margin: .35rem 0 0; font-size: .875rem; }
+.research-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: .65rem;
+  margin-block-start: .75rem;
+}
+.research-actions label { max-width: 10.25rem; }
+.research-status { margin: .65rem 0 0; color: var(--muted); font-weight: 650; }
+.research-status:empty { margin: 0; }
+.research-results:empty { display: none; }
+.research-results { display: grid; gap: .85rem; margin-block-start: .65rem; }
+.research-group h3, .research-decision h3 { margin: 0; font-size: 1rem; }
+.research-group > p { margin: .25rem 0 0; }
+.research-notice { margin: 0; }
+.research-decision {
+  display: grid;
+  gap: .35rem;
+  padding: .6rem .7rem;
+  border-inline-start: .2rem solid var(--blue);
+  background: var(--canvas);
+}
+.research-decision p, .research-picks { margin: 0; }
+.research-list { display: grid; gap: .45rem; margin: .35rem 0 0; padding: 0; list-style: none; }
+.research-listing { min-width: 0; padding: .6rem .65rem; border: 1px solid var(--line); border-radius: .35rem; overflow-wrap: anywhere; }
+.research-listing h4 { margin: 0; font-size: .95rem; }
+.research-listing p { margin: .15rem 0; font-size: .9rem; }
+.research-listing a { font-size: .875rem; }
+@media (max-width: 32rem) {
+  .research-actions button { width: 100%; }
+}

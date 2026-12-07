@@ -135,8 +135,30 @@ export function renderIndex(cards: Card[], mode: SourceMode): string {
 </html>`;
 }
 
-export function renderComparison(card: Card, mode: SourceMode): string {
+export function renderComparison(card: Card, mode: SourceMode, options: { automatic?: boolean } = {}): string {
   const product = escapeHtml(card.productName);
+  const research = options.automatic ? `
+      <section class="buying-research" aria-labelledby="buying-research-heading">
+        <h2 id="buying-research-heading">Research buying options</h2>
+        <p>Find listings and published retailer policies. Confirm the exact item, current stock, price and eligibility with the retailer.</p>
+        ${mode === 'fixture' ? '<p><span class="fixture-label">Example data</span></p>' : ''}
+        <noscript><p>Turn on JavaScript to research buying options.</p></noscript>
+        <form id="automatic-comparison" data-card-id="${escapeHtml(card.id)}" data-mode="${mode}" hidden>
+          <label>What matters to you?
+            <textarea name="prompt" maxlength="600" rows="3" required${mode === 'live' ? ' aria-describedby="research-privacy"' : ''}>${escapeHtml(('Compare listings and alternatives for ' + card.productName + '.').slice(0, 600))}</textarea>
+          </label>
+          ${mode === 'live' ? '<p class="research-privacy muted" id="research-privacy">When AI is enabled, Claude receives the priorities you enter. Leave out personal details.</p>' : ''}
+          <div class="research-actions">
+            <label>US ZIP (optional)
+              <input name="zip" type="text" inputmode="numeric" autocomplete="postal-code" pattern="[0-9]{5}" maxlength="5">
+            </label>
+            <button class="action action-check" type="submit">Find buying options</button>
+          </div>
+          <p class="research-status" role="status" aria-atomic="true"></p>
+          <div class="research-results"></div>
+        </form>
+      </section>
+      <h2>Compare your checkout quotes</h2>` : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -154,6 +176,7 @@ export function renderComparison(card: Card, mode: SourceMode): string {
       <nav class="index-nav"><a class="index-link" href="/cards/${encodeURIComponent(card.id)}">Back to recommendation</a></nav>
       <h1>Compare buying options</h1>
       <h2>${product}</h2>
+      ${research}
       <p>Enter checkout quotes for this exact configuration and condition. Include tax, shipping and required fees in each total. Your quotes stay in this tab.</p>
       <a class="source" href="${escapeHtml(card.retailerUrl)}" target="_blank" rel="noopener noreferrer" data-event="retailer_click">Check price at ${escapeHtml(card.merchant)} (opens in a new tab)</a>
       <noscript><p>Turn on JavaScript to compare quotes.</p></noscript>

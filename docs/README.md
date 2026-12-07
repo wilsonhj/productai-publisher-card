@@ -6,6 +6,7 @@ Start with the guide that matches what you are doing.
 |---|---|
 | [Demo runbook](demo-runbook.md) | Present the card at the December 6 hackathon, or any later demo. |
 | [Testing and validation](testing-and-validation.md) | Run the automated tests, validate a build by hand and sign off a release. |
+| [Comparison validation](comparison-validation.md) | Independently test and adversarially review the automatic buying-options feature. |
 | [Architecture](architecture.md) | Learn the modules, the request lifecycle, the access profiles and the security properties. |
 | [API reference](api.md) | Look up a route, a request body, a response field or an error code. |
 | [Configuration](configuration.md) | Look up an environment variable, its default and what the server refuses at startup. |

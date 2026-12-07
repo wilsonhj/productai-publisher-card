@@ -497,8 +497,13 @@ test('C1 pilot write limits follow each grant across routes and reset after one 
   const first = { Cookie: await admit() };
   const second = { Cookie: await admit() };
   const event = { cardId: scarlett, event: 'retailer_click' };
+  const research = { cardId: scarlett, prompt: 'Compare listings' };
+  assert.equal((await post('/api/comparison', research)).status, 401);
+  assert.equal((await post('/api/comparison', research, { ...first, Origin: 'https://example.net' })).status, 403);
+  assert.equal((await post('/api/comparison', research, first)).status, 404);
   const writes = await Promise.all(Array.from({ length: 30 }, () => post('/api/events', event, first)));
   assert(writes.every((response) => response.status === 204));
+  assert.equal((await post('/api/comparison', research, first)).status, 404, 'the disabled route bypasses the write limit');
   clock.time += 15_001;
   const limited = await post('/api/offers/check', { cardId: scarlett }, first);
   assert.equal(limited.status, 429);

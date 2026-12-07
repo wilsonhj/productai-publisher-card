@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Card, Deal, Lookup } from '../src/contract.ts';
 import { bindFeedback, bindReturnPrompt, renderLookup, renderLookupError, renderPlaceholders, sendClick } from '../src/reader/client.js';
+import { researchForm } from './fixtures/research-form.ts';
 import { renderIndex, renderReader } from '../src/reader/page.ts';
 import { exampleLookup, revealUrl } from './fixtures/checkout.ts';
 
@@ -952,4 +953,169 @@ test('the example store check is labelled as an example', () => {
   const { html } = renderLookup({ ...exampleLookup, store });
   assert.match(html, /<strong>Example store check:<\/strong> 2 codes listed as working/);
   assert.doesNotMatch(html, /Store check by SimplyCodes/);
+});
+
+const worksheetNote = 'You can still compare your checkout quotes below.';
+const researchStatus = {
+  invalid: 'Enter a research request and, if helpful, a five-digit US ZIP.',
+  loading: 'Looking up listings and retailer information…',
+  fixture: 'Example research results ready.',
+  live: 'Research results ready.',
+  busy: `Another research request is running or the page is sending too many. Try again in a moment. ${worksheetNote}`,
+  allowance: `This server has used its research runs until it restarts. ${worksheetNote}`,
+  unavailable: `Research is unavailable. ${worksheetNote}`,
+  unreadable: `The research response could not be read. ${worksheetNote}`,
+  unreached: `Research could not be reached. ${worksheetNote}`,
+};
+const researchAnswer = (mode: string) => ({ mode, options: [], evidence: [] });
+
+test('research sends no request for an empty or oversized prompt or a malformed ZIP', async () => {
+  let sent = 0;
+  const harness = researchForm(async () => { sent++; return Response.json(researchAnswer('fixture')); });
+  const attempts: Array<[string, string]> = [['', ''], ['   ', ''], ['x'.repeat(601), ''], ['Compare sound cards', '9021'], ['Compare sound cards', '9021a'], ['Compare sound cards', '902101']];
+  for (const [prompt, zip] of attempts) {
+    harness.form.elements.prompt.value = prompt;
+    harness.form.elements.zip.value = zip;
+    harness.status.textContent = '';
+    await harness.submit();
+    assert.equal(harness.status.textContent, researchStatus.invalid, `prompt ${prompt.length} chars, zip "${zip}"`);
+    assert.equal(harness.button.disabled, false);
+  }
+  assert.equal(sent, 0);
+  harness.form.elements.prompt.value = 'x'.repeat(600);
+  harness.form.elements.zip.value = '90210';
+  await harness.submit();
+  assert.equal(sent, 1, 'a 600 character prompt is the longest accepted');
+});
+
+test('research shows a loading state and ignores a second submit while a request is in flight', async () => {
+  let sent = 0;
+  let finish!: (response: Response) => void;
+  const harness = researchForm(() => { sent++; return new Promise<Response>(resolve => { finish = resolve; }); });
+  const first = harness.submit();
+  assert.equal(harness.status.textContent, researchStatus.loading);
+  assert.equal(harness.button.disabled, true);
+  assert.equal(harness.results.attrs['aria-busy'], 'true');
+  // Not awaited: without the guard this second request would never settle, and the test must fail, not hang.
+  void harness.submit();
+  assert.equal(sent, 1);
+  assert.equal(harness.status.textContent, researchStatus.loading);
+  finish(Response.json(researchAnswer('fixture')));
+  await first;
+  assert.equal(harness.status.textContent, researchStatus.fixture);
+  assert.equal(harness.button.disabled, false);
+  assert.equal(harness.results.attrs['aria-busy'], 'false');
+});
+
+test('research says whether results are example data or live', async () => {
+  const fixture = researchForm(async () => Response.json(researchAnswer('fixture')), 'fixture');
+  await fixture.submit();
+  assert.equal(fixture.status.textContent, researchStatus.fixture);
+  const live = researchForm(async () => Response.json(researchAnswer('live')), 'live');
+  await live.submit();
+  assert.equal(live.status.textContent, researchStatus.live);
+  for (const harness of [fixture, live]) {
+    assert.equal(harness.button.disabled, false);
+    assert.equal(harness.results.attrs['aria-busy'], 'false');
+  }
+});
+
+test('research failures show their own wording, keep the worksheet usable and re-enable the form', async () => {
+  const text = (body: string, status: number) => new Response(body, { status });
+  const cases: Array<[string, () => Promise<Response>, string]> = [
+    ['busy', async () => Response.json({ error: 'busy' }, { status: 429 }), researchStatus.busy],
+    ['too many requests', async () => Response.json({ error: 'too_many_requests' }, { status: 429 }), researchStatus.busy],
+    ['429 without JSON', async () => text('slow down', 429), researchStatus.busy],
+    ['allowance used', async () => Response.json({ error: 'allowance_used' }, { status: 429 }), researchStatus.allowance],
+    ['502', async () => Response.json({ error: 'unavailable' }, { status: 502 }), researchStatus.unavailable],
+    ['404', async () => text('missing', 404), researchStatus.unavailable],
+    ['200 without JSON', async () => text('<html>', 200), researchStatus.unreadable],
+    ['wrong mode', async () => Response.json(researchAnswer('live')), researchStatus.unreadable],
+    ['no options', async () => Response.json({ mode: 'fixture', evidence: [] }), researchStatus.unreadable],
+    ['no evidence', async () => Response.json({ mode: 'fixture', options: [] }), researchStatus.unreadable],
+    ['request throws', async () => { throw new TypeError('offline'); }, researchStatus.unreached],
+  ];
+  for (const [name, answer, expected] of cases) {
+    const harness = researchForm(answer);
+    await harness.submit();
+    assert.equal(harness.status.textContent, expected, name);
+    assert.equal(harness.button.disabled, false, `${name}: button enabled again`);
+    assert.equal(harness.results.attrs['aria-busy'], 'false', `${name}: not busy`);
+    assert.equal(harness.results.children.length, 0, `${name}: no results shown`);
+  }
+});
+
+test('a failed research retry preserves and labels results only for the same request', async () => {
+  let attempts = 0;
+  const harness = researchForm(async () => {
+    if (attempts++ > 0) return Response.json({ error: 'unavailable' }, { status: 502 });
+    return Response.json({ ...researchAnswer('live'), notice: 'First search completed.' });
+  }, 'live');
+  await harness.submit();
+  await harness.submit();
+  assert.ok(harness.results.descendants.some(node => node.textContent === 'First search completed.'));
+  assert.match(harness.status.textContent, /previous search/i);
+  harness.form.elements.zip.value = '02139';
+  await harness.submit();
+  assert.equal(harness.results.childElementCount, 0);
+  assert.doesNotMatch(harness.status.textContent, /previous search/i);
+});
+
+test('an invalid research attempt clears earlier results before either validation path returns', async () => {
+  for (const field of ['prompt', 'zip'] as const) {
+    let sent = 0;
+    const harness = researchForm(async () => {
+      sent++;
+      return sent === 1 ? Response.json(researchAnswer('fixture')) : new Response(null, { status: 502 });
+    });
+    await harness.submit();
+    assert.ok(harness.results.childElementCount > 0);
+    const original = harness.form.elements[field].value;
+    if (field === 'prompt') {
+      harness.form.elements.prompt.value = '   ';
+      await harness.submit();
+    } else {
+      harness.form.elements.zip.value = '021';
+      harness.invalidField(); // Native pattern validation prevents the submit event.
+    }
+    assert.equal(harness.results.childElementCount, 0, field);
+    assert.equal(harness.status.textContent, researchStatus.invalid, field);
+    assert.equal(sent, 1, field);
+    harness.form.elements[field].value = original;
+    await harness.submit();
+    assert.equal(harness.status.textContent, researchStatus.unavailable, 'cleared results cannot be described as visible');
+  }
+});
+
+test('research headings call fixture policy text an example and keep live policy text as published by the retailer', async () => {
+  const evidence = [
+    { merchant: 'Example', field: 'pickup', status: 'published', text: 'Pickup in store.' },
+    { merchant: 'Example', field: 'delivery', status: 'needs_confirmation', text: 'Ask the store.' },
+  ];
+  const headings = async (mode: string) => {
+    const harness = researchForm(async () => Response.json({ mode, options: [], evidence }), mode);
+    await harness.submit();
+    return harness.results.descendants.map(node => node.textContent).filter(line => /^(Example policy text|Published by retailer|Needs confirmation)$/.test(line));
+  };
+  assert.deepEqual(await headings('fixture'), ['Example policy text', 'Needs confirmation']);
+  assert.deepEqual(await headings('live'), ['Published by retailer', 'Needs confirmation']);
+});
+
+test('a shortlist pick identifies the selected listing when retailers use the same title', async () => {
+  const common = { title: 'Scarlett 2i2', relation: 'matching_title', currency: 'USD' };
+  const options = [
+    { ...common, id: 'a', merchant: 'First seller', priceCents: 12000, url: 'https://example.com/first' },
+    { ...common, id: 'b', merchant: 'Second seller', priceCents: 15000, url: 'https://example.org/second' },
+  ];
+  const decision = { summary: 'Selected listing', picks: [{ id: 'b', reason: 'Check the listed price.' }] };
+  const harness = researchForm(async () => Response.json({ mode: 'live', options, evidence: [], decision }), 'live');
+  await harness.submit();
+  const shortlist = harness.results.descendants.find(node => node.className === 'research-picks');
+  assert.ok(shortlist);
+  const visible = shortlist.descendants.map(node => node.textContent).join(' ');
+  assert.match(visible, /Second seller/);
+  assert.match(visible, /\$150\.00 listed/);
+  assert.doesNotMatch(visible, /First seller/);
+  assert.deepEqual(shortlist.descendants.filter(node => node.tag === 'a').map(node => node.attrs.href),
+    ['https://example.org/second']);
 });

@@ -14,6 +14,7 @@ The routes are implemented in [`../src/app.ts`](../src/app.ts). The response typ
 | [`/style.css`, `/client.js`, `/compare.js`](#static-assets) | `GET`, `HEAD` | Static assets | Open | Grant | Grant | Open |
 | [`/health`](#get-health) | `GET`, `HEAD` | Liveness | Open | Open | Open | Open |
 | [`/api/offers/check`](#post-apiofferscheck) | `POST` | Run one store check | Open | Grant | Grant | Open |
+| [`/api/comparison`](#post-apicomparison) | `POST` | Research buying options | When enabled on loopback | Disabled | Disabled | Disabled |
 | [`/api/outcomes`](#post-apioutcomes) | `POST` | Report a checkout outcome | Open | Grant | Grant | Open |
 | [`/api/events`](#post-apievents) | `POST` | Count a link click | Open | Grant | Grant | Open |
 | [`/api/metrics`](#get-apimetrics) | `GET`, `HEAD` | Read the counts | Open | Grant | Operator bearer | `404` |
@@ -75,14 +76,14 @@ Every `GET` route also answers `HEAD` with the same status and headers and no bo
 
 ### POST requests
 
-All three API POST routes share these rules.
+The API POST routes share these rules.
 
 | Requirement | Detail | Failure |
 |---|---|---|
 | Method | `POST` only | `405`, `Allow: POST` |
 | Grant | Hosted and pilot: a valid `access` cookie | `401`, error `access` |
 | `Origin` header | Must equal the expected origin exactly. Local: `http://` plus the request's `Host` header, for example `http://127.0.0.1:3000`. Hosted and pilot: `https://<PUBLIC_HOST>`. Vercel preview: `https://<VERCEL_URL>`. A missing header fails. | `403` |
-| Write limit | Pilot only: 30 accepted POSTs per grant in any 60 seconds, counted across all three routes | `429`, error `too_many_requests` |
+| Write limit | Pilot only: 30 accepted POSTs per grant in any 60 seconds, counted across store checks, outcomes and events | `429`, error `too_many_requests` |
 | `Content-Type` header | `application/json`. Parameters such as `; charset=utf-8` are allowed. | `415` |
 | Body size | At most 4096 bytes | `413` |
 | Body | One JSON object with exactly the keys the route names. No extra keys. | `400` |
@@ -193,7 +194,26 @@ curl -s -c jar.txt -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/cards/
 
 ### Buying options for a card
 
-`GET /cards/<id>/compare` opens a separate comparison worksheet and supports the same host, access, HEAD and unknown-card behavior as the recommendation. A pilot passphrase submission returns the visitor to the requested comparison. Seller names, prices and offer status are entered and compared in the browser. This page calls no provider or quote API.
+`GET /cards/<id>/compare` opens the comparison page with the same host, access, HEAD and unknown-card behavior as the recommendation. The shopper-confirmed worksheet compares quotes in the browser. When local research is enabled, the page also shows a research form. Loading either section contacts no provider.
+
+### `POST /api/comparison`
+
+The loopback server accepts the same-origin JSON object `{"cardId":"scarlett-2i2","prompt":"Prioritize open-box and returns","zip":"00000"}`. The prompt accepts up to 600 characters and needs at least one non-whitespace character. The ZIP is optional and must have five digits when supplied. Extra fields are rejected. The server resolves the card from the catalog and controls the provider endpoints.
+
+A successful response contains `mode`, `options`, `evidence` and `notice`. Listings contain `id`, `title`, `merchant`, `priceCents`, `currency`, `url`, `relation`, `condition` and `observedAt`. `observedAt` is the server's clock when it ran the search, not when the retailer last set the price; the page shows it as "Searched". Evidence contains `merchant`, `field`, `status`, `text` and a nullable `url`. If an enabled Claude advisor returns a usable result, `decision` contains a model label, a summary and picks referencing listed option IDs. A matching title is a lead for verifying the exact variant.
+
+| Status | Meaning |
+|---|---|
+| `400` | Invalid JSON object or fields |
+| `403` | Wrong Host or Origin |
+| `404` | Unknown card or research disabled for this profile |
+| `405` | Method other than POST |
+| `413` | Body exceeds 4096 bytes |
+| `415` | Content type other than JSON |
+| `429` | Error `busy`: a live comparison is in progress. Error `allowance_used`: the server has used its 20 live actions, which lasts until it restarts. Neither carries `Retry-After`. |
+| `502` | Provider failure or incompatible response mode |
+
+The server checks the grant in hosted and pilot profiles and checks the origin in all profiles. With research disabled, a request that passes those checks returns `404` before body validation and uses no pilot write slot.
 
 ### Static assets
 

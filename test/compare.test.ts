@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { bindResultUpdates, bindRetailerClicks, compareQuotes } from '../src/reader/compare.js';
 import { renderComparison } from '../src/reader/page.ts';
 import { cards } from '../src/cards.ts';
+import { researchForm } from './fixtures/research-form.ts';
 
 const pickup = { seller: 'Pickup', base: '3052.00', plan: '216.91', eligibility: 'confirmed' };
 const delivery = { seller: 'Delivery', base: '3105.00', plan: '', eligibility: 'confirmed' };
@@ -137,4 +138,113 @@ test('a row holding only spaces is still an empty row', () => {
   const spaces = { seller: '', base: '  ', plan: ' ', eligibility: 'pending' };
   assert.doesNotMatch(compareQuotes([pickup, delivery, spaces], false), /Option 3/);
   assert.doesNotMatch(compareQuotes([pickup, delivery, spaces], true), /Option 3/);
+});
+
+test('automatic research is opt-in, labels fixtures, and escapes the card-seeded prompt', () => {
+  assert.doesNotMatch(renderComparison(cards[0], 'fixture'), /automatic-comparison/);
+  const html = renderComparison({ ...cards[0], productName: '</textarea><img src=x>' }, 'fixture', { automatic: true });
+  assert.match(html, /Research buying options/);
+  assert.match(html, /automatic-comparison[^>]*data-mode="fixture" hidden/);
+  assert.match(html, /Example data/);
+  assert.match(html, /&lt;\/textarea&gt;&lt;img src=x&gt;/);
+  assert.doesNotMatch(html, /<img src=x>/);
+  assert.match(html, /Compare your checkout quotes/);
+  assert.match(html, /id="quote-comparison"/);
+  assert.match(renderComparison(cards[0], 'live', { automatic: true }), /Claude receives the priorities you enter/);
+});
+
+test('research starts only on submit, sends the expected fields, and renders safe attributed listings', async () => {
+  const permitted = 'https://shop.example.com/items/%2f';
+  const body = {
+    mode: 'fixture', notice: 'Example listings.',
+    options: [
+      { id: 'allowed', title: '<img src=x>', relation: 'matching_title', merchant: 'Example', url: permitted,
+        priceCents: 12900, currency: 'USD', condition: 'open_box', observedAt: '2026-12-06' },
+      { id: 'unsafe', title: 'Unsafe listing', relation: 'alternative', url: 'javascript:alert(1)' },
+    ],
+    evidence: [
+      { merchant: 'Example', field: 'pickup', status: 'needs_confirmation', text: 'Ask the store.', url: 'https://127.0.0.1/' },
+    ],
+    decision: { model: 'example', summary: 'Compare the listings.', picks: [
+      { id: 'allowed', reason: 'Check the open-box terms.' },
+      { id: 'missing', reason: 'Unbound recommendation.' },
+    ] },
+  };
+  const requests: RequestInit[] = [];
+  const harness = researchForm(async (path, init) => {
+    assert.equal(path, '/api/comparison');
+    assert.equal(harness.button.disabled, true);
+    requests.push(init!);
+    return Response.json(body);
+  });
+  assert.equal(harness.form.hidden, false);
+  assert.equal(requests.length, 0);
+  harness.form.elements.zip.value = '90210';
+  await harness.submit();
+  assert.deepEqual(JSON.parse(String(requests[0].body)), { cardId: 'scarlett-2i2', prompt: 'Compare sound cards', zip: '90210' });
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(harness.status.textContent, 'Example research results ready.');
+  const rendered = harness.results.descendants;
+  // The shortlist and the listing both link to the selected source.
+  assert.deepEqual(rendered.filter(node => node.tag === 'a').map(node => node.attrs.href), [permitted, permitted]);
+  assert.ok(rendered.some(node => node.textContent === 'Open example listing'));
+  assert.deepEqual(rendered.filter(node => node.tag === 'img'), []);
+  assert.ok(rendered.some(node => node.textContent === '<img src=x>'));
+  assert.ok(rendered.some(node => node.textContent === 'Example · $129.00 listed · Open box'));
+  // An example listing was never observed anywhere, so it carries no date.
+  assert.ok(rendered.some(node => node.textContent === 'Example listing'));
+  assert.ok(!rendered.some(node => /Dec 6, 2026/.test(node.textContent)));
+  assert.ok(rendered.some(node => node.textContent === 'Needs confirmation'));
+  assert.ok(!rendered.some(node => node.textContent === 'Unbound recommendation.'));
+});
+
+test('research leaves the quote worksheet usable on rate limit, offline failure, and a wrong-mode answer', async () => {
+  let requests = 0;
+  const harness = researchForm(async (_path, init) => {
+    assert.equal(Object.hasOwn(JSON.parse(String(init!.body)), 'zip'), false);
+    if (++requests === 1) return Response.json({}, { status: 429 });
+    if (requests === 2) throw new TypeError('network unavailable');
+    return Response.json({ mode: 'live', options: [{
+      id: 'shopping', title: 'Shopping listing', relation: 'matching_title',
+      url: 'https://www.google.com/shopping/product/123',
+    }], evidence: [] });
+  });
+  await harness.submit();
+  assert.match(harness.status.textContent, /Try again in a moment\. You can still compare your checkout quotes below\.$/);
+  await harness.submit();
+  assert.match(harness.status.textContent, /could not be reached/);
+  await harness.submit();
+  assert.match(harness.status.textContent, /could not be read/);
+  assert.equal(harness.results.children.length, 0);
+  assert.equal(harness.button.disabled, false);
+  assert.equal(harness.results.attrs['aria-busy'], 'false');
+  harness.form.dataset.mode = 'live';
+  await harness.submit();
+  assert.equal(harness.results.descendants.find(node => node.tag === 'a')?.textContent, 'Open Google Shopping result');
+});
+
+test('a live listing is dated by when the search ran, and a second run replaces the first results', async () => {
+  const listing = (id: string, title: string) => ({ id, title, relation: 'matching_title', merchant: 'Example',
+    url: 'https://shop.example.com/' + id, priceCents: 12900, currency: 'USD', observedAt: '2026-12-06' });
+  let run = 0;
+  const harness = researchForm(async () => Response.json({
+    mode: 'live', options: [listing('a' + ++run, 'Listing from run ' + run)], evidence: [],
+  }), 'live');
+  await harness.submit();
+  const first = harness.results.descendants;
+  // The date is the server's clock when it searched, not when the retailer last set the price.
+  assert.ok(first.some(node => node.textContent === 'Searched Dec 6, 2026'));
+  assert.ok(!first.some(node => /^Observed/.test(node.textContent)));
+  await harness.submit();
+  const titles = harness.results.descendants.filter(node => node.tag === 'h4').map(node => node.textContent);
+  assert.deepEqual(titles, ['Listing from run 2']);
+});
+
+test('an answer whose listings or evidence are not objects is unreadable, not unreachable', async () => {
+  for (const body of [{ options: [null], evidence: [] }, { options: [], evidence: [null] }, { options: ['x'], evidence: [] }]) {
+    const harness = researchForm(async () => Response.json({ mode: 'fixture', ...body }));
+    await harness.submit();
+    assert.match(harness.status.textContent, /^The research response could not be read\./, JSON.stringify(body));
+    assert.equal(harness.results.children.length, 0);
+  }
 });

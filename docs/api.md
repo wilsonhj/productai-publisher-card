@@ -76,14 +76,14 @@ Every `GET` route also answers `HEAD` with the same status and headers and no bo
 
 ### POST requests
 
-All three API POST routes share these rules.
+The API POST routes share these rules.
 
 | Requirement | Detail | Failure |
 |---|---|---|
 | Method | `POST` only | `405`, `Allow: POST` |
 | Grant | Hosted and pilot: a valid `access` cookie | `401`, error `access` |
 | `Origin` header | Must equal the expected origin exactly. Local: `http://` plus the request's `Host` header, for example `http://127.0.0.1:3000`. Hosted and pilot: `https://<PUBLIC_HOST>`. Vercel preview: `https://<VERCEL_URL>`. A missing header fails. | `403` |
-| Write limit | Pilot only: 30 accepted POSTs per grant in any 60 seconds, counted across all three routes | `429`, error `too_many_requests` |
+| Write limit | Pilot only: 30 accepted POSTs per grant in any 60 seconds, counted across store checks, outcomes and events | `429`, error `too_many_requests` |
 | `Content-Type` header | `application/json`. Parameters such as `; charset=utf-8` are allowed. | `415` |
 | Body size | At most 4096 bytes | `413` |
 | Body | One JSON object with exactly the keys the route names. No extra keys. | `400` |
@@ -213,7 +213,7 @@ A successful response contains `mode`, `options`, `evidence` and `notice`. Listi
 | `429` | Error `busy`: a live comparison is in progress. Error `allowance_used`: the server has used its 20 live actions, which lasts until it restarts. Neither carries `Retry-After`. |
 | `502` | Provider failure or incompatible response mode |
 
-Hosted and pilot access checks still run before this handler.
+The server checks the grant in hosted and pilot profiles and checks the origin in all profiles. With research disabled, a request that passes those checks returns `404` before body validation and uses no pilot write slot.
 
 ### Static assets
 

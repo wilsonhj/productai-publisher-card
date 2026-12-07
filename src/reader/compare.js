@@ -252,13 +252,20 @@ export function initAutomaticComparison(form, request = globalThis.fetch) {
   const results = form.querySelector('.research-results');
   const button = form.querySelector('button[type="submit"]');
   let displayedRequest;
+  function showInvalidInput() {
+    displayedRequest = undefined;
+    results.replaceChildren();
+    status.textContent = 'Enter a research request and, if helpful, a five-digit US ZIP.';
+  }
+  // Native validation fires on each invalid field, before submit, and does not bubble.
+  form.addEventListener('invalid', showInvalidInput, true);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (button.disabled) return;
     const prompt = form.elements.prompt.value.trim();
     const zip = form.elements.zip.value.trim();
     if (!prompt || prompt.length > 600 || (zip && !/^[0-9]{5}$/.test(zip))) {
-      status.textContent = 'Enter a research request and, if helpful, a five-digit US ZIP.';
+      showInvalidInput();
       return;
     }
     const input = { cardId: form.dataset.cardId, prompt };

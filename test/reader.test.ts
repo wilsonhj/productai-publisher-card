@@ -1061,6 +1061,32 @@ test('a failed research retry preserves and labels results only for the same req
   assert.doesNotMatch(harness.status.textContent, /previous search/i);
 });
 
+test('an invalid research attempt clears earlier results before either validation path returns', async () => {
+  for (const field of ['prompt', 'zip'] as const) {
+    let sent = 0;
+    const harness = researchForm(async () => {
+      sent++;
+      return sent === 1 ? Response.json(researchAnswer('fixture')) : new Response(null, { status: 502 });
+    });
+    await harness.submit();
+    assert.ok(harness.results.childElementCount > 0);
+    const original = harness.form.elements[field].value;
+    if (field === 'prompt') {
+      harness.form.elements.prompt.value = '   ';
+      await harness.submit();
+    } else {
+      harness.form.elements.zip.value = '021';
+      harness.invalidField(); // Native pattern validation prevents the submit event.
+    }
+    assert.equal(harness.results.childElementCount, 0, field);
+    assert.equal(harness.status.textContent, researchStatus.invalid, field);
+    assert.equal(sent, 1, field);
+    harness.form.elements[field].value = original;
+    await harness.submit();
+    assert.equal(harness.status.textContent, researchStatus.unavailable, 'cleared results cannot be described as visible');
+  }
+});
+
 test('research headings call fixture policy text an example and keep live policy text as published by the retailer', async () => {
   const evidence = [
     { merchant: 'Example', field: 'pickup', status: 'published', text: 'Pickup in store.' },

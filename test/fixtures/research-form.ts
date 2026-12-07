@@ -30,8 +30,14 @@ export function researchForm(request: typeof fetch, mode = 'fixture') {
     querySelector(selector: string) {
       return selector === '.research-status' ? status : selector === '.research-results' ? results : button;
     },
-    addEventListener(type: string, listener: (event: { preventDefault(): void }) => Promise<void>) { listeners[type] = listener; },
+    addEventListener(type: string, listener: (event: { preventDefault(): void }) => Promise<void>, capture = false) {
+      listeners[capture ? type + ':capture' : type] = listener;
+    },
   };
   initAutomaticComparison(form, request);
-  return { form, results, status, button, submit: () => listeners.submit({ preventDefault() {} }) };
+  return {
+    form, results, status, button,
+    invalidField: () => listeners['invalid:capture']?.({ preventDefault() {} }),
+    submit: () => listeners.submit({ preventDefault() {} }),
+  };
 }
